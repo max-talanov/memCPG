@@ -16,6 +16,8 @@ PEAK_FORCE_N = {'ankle_E': 8., 'ankle_F': 2.8, 'hip_E': 4., 'hip_F': 3.,
 NEUTRAL_ANGLES = dict(zip(JOINTS, (-.25, .65, .65)))
 LEADING_ANGLE_OFFSETS = dict(zip(JOINTS, (-.08, .20, -.06)))
 REST_FIBRE_FRACTION = .6
+PELVIS_UNLOADED_DROP_M = .01
+PELVIS_JOINT = 'pelvis_slide_z'
 
 
 def source_path():
@@ -30,8 +32,26 @@ def make_force_scene(xml, controlled_mass_kg, exchange_ms, belt_mps):
     root.find('compiler').set('settotalmass', str(controlled_mass_kg))
     root.find('option').set('timestep', str(exchange_ms / 1000))
     world = root.find('worldbody')
+    rail = ET.SubElement(world, 'body', name='shared_pelvis')
+    gravity_z = float(root.find('option').get('gravity', '0 0 -9.81').split()[2])
+    # A passive support bears the model weight at the specified drop without paw contact.
+    stiffness = controlled_mass_kg * abs(gravity_z) / PELVIS_UNLOADED_DROP_M
+    damping = 2 * math.sqrt(stiffness * controlled_mass_kg)
+    ET.SubElement(rail, 'joint', name=PELVIS_JOINT, type='slide', axis='0 0 1',
+                  stiffness=str(stiffness), damping=str(damping), armature='0')
     for side in SIDES:
         world.remove(world.find(f"body[@name='pelvis_ref_{side}']"))
+        pelvis = world.find(f"body[@name='pelvis_m_{side}']")
+        mount = np.array(pelvis.get('pos').split(), dtype=float)
+        # Put the original pelvis mass on the rail and keep each hip at its mount offset.
+        geom = pelvis.find(f"geom[@name='pelvis_m_geom_{side}']")
+        ends = np.array(geom.get('fromto').split(), dtype=float).reshape(2, 3)
+        geom.set('fromto', ' '.join(map(str, (ends + mount).ravel())))
+        pelvis.remove(geom)
+        rail.append(geom)
+        del pelvis.attrib['mocap']
+        world.remove(pelvis)
+        rail.append(pelvis)
     belt = world.find("geom[@name='treadmill']")
     belt.set('surfacevel', f'{-belt_mps} 0 0 0 0 0')
     constraints = root.find('actuator')
@@ -79,6 +99,9 @@ class TreadmillBody:
         self.belt_id = model.geom('treadmill').id
         self.paw_geoms = {side: {model.geom(f'{part}_m_geom_{side}').id for part in ('foot', 'toe')}
                           for side in SIDES}
+        pelvis_joint = model.joint(PELVIS_JOINT).id
+        self.pelvis_qpos = int(model.jnt_qposadr[pelvis_joint])
+        self.pelvis_dof = int(model.jnt_dofadr[pelvis_joint])
         for joints in self.joint_ids.values():
             for joint, joint_id in joints.items():
                 data.qpos[model.jnt_qposadr[joint_id]] = NEUTRAL_ANGLES[joint]
@@ -100,7 +123,12 @@ class TreadmillBody:
         self.metadata = {
             'source_xml_sha256': hashlib.sha256(source).hexdigest(), 'source_xml': str(path),
             'engine_version': mujoco.__version__, 'belt_mps': belt_mps, 'exchange_ms': exchange_ms,
-            'pelvis': 'fixed supports', 'muscle_groups': self.names,
+            'pelvis': 'shared vertical slide with passive spring and damper',
+            'pelvis_support': {'unloaded_drop_mm': 1000 * PELVIS_UNLOADED_DROP_M,
+                               'stiffness_N_per_m': float(model.jnt_stiffness[pelvis_joint]),
+                               'damping_N_s_per_m': float(model.dof_damping[self.pelvis_dof])},
+            'initial_fibre_equilibrium': 'passive tendon and fibre force balance',
+            'muscle_groups': self.names,
             'controlled_mass_kg': controlled_mass, 'leading_side': leading_side,
             'initial_angles_rad': {side: {joint: float(data.qpos[model.jnt_qposadr[idx]])
                                           for joint, idx in joints.items()}
@@ -145,8 +173,11 @@ class TreadmillBody:
         return self.lengths_mm().tolist()
 
     def sample(self, lengths, muscle_states, time_ms, passive_forces=None):
-        row = {'time_ms': time_ms}
         model, data = self.model, self.data
+        row = {'time_ms': time_ms,
+               'pelvis_vertical_displacement_mm': 1000 * data.qpos[self.pelvis_qpos],
+               'pelvis_vertical_velocity_mm_s': 1000 * data.qvel[self.pelvis_dof],
+               'pelvis_support_N': data.qfrc_passive[self.pelvis_dof]}
         for side, joints in self.joint_ids.items():
             for joint, idx in joints.items():
                 row[f'{side}_{joint}_angle_rad'] = data.qpos[model.jnt_qposadr[idx]]
@@ -203,6 +234,10 @@ class TreadmillCoupling:
                 cell.set_musculotendon_length(path_mm)
                 for segment in cell.muscle_unit:
                     segment.p0_fHill = PEAK_FORCE_N[group]
+                    if not hasattr(segment, 'passive_start_fHill'):
+                        raise RuntimeError('Recompile NEURON mechanisms: nrnivmodl mod_files '
+                                           '(treadmill requires passive fibre initialization)')
+                    segment.passive_start_fHill = 1
 
     def _make_body(self):
         from constants import TREADMILL_LEADING_SIDE

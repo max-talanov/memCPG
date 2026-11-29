@@ -16,7 +16,7 @@ NEURON {
     RANGE length, fiber_length0, tendon_slack_length, fiber_length, velocity
     RANGE p0, tendon_strain_at_fmax, active_width, passive_width
     RANGE max_shortening_rate, fv_shape, fv_max, damping
-    RANGE min_fiber_ratio, max_fiber_ratio
+    RANGE min_fiber_ratio, max_fiber_ratio, passive_start
     RANGE A, F, Fc, Fpassive, xm, xce, xm_init, xce_init
 }
 
@@ -34,6 +34,7 @@ PARAMETER {
     damping = 0.05             : normalized force / normalized velocity
     min_fiber_ratio = 0.4
     max_fiber_ratio = 1.6
+    passive_start = 0          : start at passive force balance for the supplied path length
     xm_init = -8               : legacy coordinate origins, not physical lengths
     xce_init = -8
 }
@@ -53,6 +54,7 @@ ASSIGNED {
 
 INITIAL {
     fiber_length = fiber_length0
+    if (passive_start != 0) { fiber_length = passive_equilibrium() }
     evaluate()
 }
 
@@ -72,17 +74,49 @@ DERIVATIVE contraction {
     fiber_length' = velocity
 }
 
-PROCEDURE evaluate() { LOCAL strain, ratio, active, passive, u
+FUNCTION tendon_force_ratio(lf (mm)) { LOCAL strain
+    strain = (length-lf-tendon_slack_length)/tendon_slack_length
+    tendon_force_ratio = 0
+    if (strain > 0) { tendon_force_ratio = strain/tendon_strain_at_fmax }
+}
+
+FUNCTION passive_force_ratio(ratio) {
+    passive_force_ratio = 0
+    if (ratio > 1) { passive_force_ratio = ((ratio-1)/passive_width)^2 }
+}
+
+FUNCTION passive_equilibrium() (mm) { LOCAL slack_fiber, lo, hi, mid, i
+    slack_fiber = length - tendon_slack_length
+    if (slack_fiber <= fiber_length0) {
+        passive_equilibrium = slack_fiber
+        if (slack_fiber < min_fiber_ratio*fiber_length0) {
+            passive_equilibrium = min_fiber_ratio*fiber_length0
+        }
+    } else {
+        : At zero velocity and activation, tendon force equals passive fibre force.
+        lo = fiber_length0
+        hi = max_fiber_ratio*fiber_length0
+        if (slack_fiber < hi) { hi = slack_fiber }
+        FROM i = 0 TO 39 {
+            mid = (lo+hi)/2
+            if (tendon_force_ratio(mid) > passive_force_ratio(mid/fiber_length0)) {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        passive_equilibrium = (lo+hi)/2
+    }
+}
+
+PROCEDURE evaluate() { LOCAL ratio, active, passive, u
     A = activation
     if (A < 0) { A = 0 }
     if (A > 1) { A = 1 }
     ratio = fiber_length/fiber_length0
     active = A*exp(-((ratio-1)/active_width)^2)
-    passive = 0
-    if (ratio > 1) { passive = ((ratio-1)/passive_width)^2 }
-    strain = (length-fiber_length-tendon_slack_length)/tendon_slack_length
-    F = 0
-    if (strain > 0) { F = p0*strain/tendon_strain_at_fmax }
+    passive = passive_force_ratio(ratio)
+    F = p0*tendon_force_ratio(fiber_length)
     Fc = p0*active
     Fpassive = p0*passive
     u = balance_velocity(F/p0, active, passive)

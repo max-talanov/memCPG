@@ -112,10 +112,14 @@ def plot_treadmill_history(history, path, title='Supported hindlimbs · force-dr
 
     receptor_current = 'L_CUT_current_nA' in history
     has_feedback = 'L_CUT_rate_Hz' in history or receptor_current
-    figure = Figure(figsize=(12, 11 if has_feedback else 9), constrained_layout=True)
+    has_pelvis = 'pelvis_vertical_displacement_mm' in history
+    rows = 4 + has_feedback + has_pelvis
+    figure = Figure(figsize=(12, 2.2 * rows), constrained_layout=True)
     FigureCanvasAgg(figure)
-    axes = figure.subplots(5 if has_feedback else 4, 2, sharex=True, sharey='row')
+    axes = figure.subplots(rows, 2, sharex=True)
     t = np.asarray(history['time_ms']) / 1000
+    for row in range(4 + has_feedback):
+        axes[row, 1].sharey(axes[row, 0])
     for col, (side, label) in enumerate((('L', 'Left'), ('R', 'Right'))):
         for row, joint in enumerate(('hip', 'knee', 'ankle')):
             ax = axes[row, col]
@@ -144,6 +148,15 @@ def plot_treadmill_history(history, path, title='Supported hindlimbs · force-dr
             axes[4, col].legend(loc='upper right', fontsize=8)
             axes[4, col].grid(alpha=.18)
         axes[-1, col].set_xlabel('Time (s)')
+    if has_pelvis:
+        for ax, key, label, unit in zip(axes[-1],
+                                        ('pelvis_vertical_displacement_mm', 'pelvis_support_N'),
+                                        ('Shared pelvis height change', 'Passive pelvis support'),
+                                        ('Displacement (mm)', 'Vertical force (N)')):
+            ax.plot(t, history[key], color='tab:purple')
+            ax.set_title(label, loc='left')
+            ax.set_ylabel(unit)
+            ax.grid(alpha=.18)
     figure.suptitle(title)
     figure.savefig(path, dpi=150)
 
