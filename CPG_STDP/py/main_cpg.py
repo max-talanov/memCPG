@@ -4,6 +4,10 @@ import os
 import time
 import gc
 from dataclasses import replace
+from functools import partial
+from pathlib import Path
+from stat import S_IMODE
+from tempfile import NamedTemporaryFile
 
 # Fix for macOS having PYTHONPATH pointing to system NEURON
 if "darwin" in sys.platform:
@@ -75,8 +79,9 @@ STDP_DIR_LEFT = f'./{file_name}/stdp_1'
 STDP_DIR_RIGHT = f'./{file_name}/stdp_2'
 
 
-def save_stdp_weights(leg, stdp_dir, version):
+def save_stdp_weights(leg, stdp_dir, version, archive):
     stdp_count = 0
+    local_weights = []
     for src_gid, post_gid, weight_vec in leg.weight_changes_vectors:
         try:
             src_obj = pc.gid2cell(src_gid) if pc.gid_exists(src_gid) else None
@@ -87,15 +92,26 @@ def save_stdp_weights(leg, stdp_dir, version):
 
             safe_name = safe_filename(f'{src_type}_{src_gid}_to_{post_type}_{post_gid}.hdf5')
             fname = f'{stdp_dir}/{safe_name}'
+            weights = np.array(weight_vec)
+            local_weights.append((src_gid, post_gid, weights))
 
             with hdf5.File(fname, 'w') as file:
-                file.create_dataset(f'#0_step_{version}', data=np.array(weight_vec), compression="gzip")
+                file.create_dataset(f'#0_step_{version}', data=weights, compression="gzip")
             stdp_count += 1
 
         except Exception as e:
             print(f"      ⚠️ Error saving STDP weight {src_gid} → {post_gid}: {e}")
 
     logging.info(f"      ✅ [rank {rank}] Saved {stdp_count} STDP weight change files to {stdp_dir}")
+    gathered = pc.py_gather(local_weights, 0)
+    if archive is not None:
+        group = archive.create_group(f'stdp/{Path(stdp_dir).name}')
+        group.attrs['sample_interval_ms'] = 10.
+        for source_rank, weights_on_rank in enumerate(gathered):
+            for index, (src_gid, post_gid, weights) in enumerate(weights_on_rank):
+                trace = group.create_dataset(f'rank{source_rank}_{index}', data=weights, compression='gzip')
+                trace.attrs['src_gid'] = src_gid
+                trace.attrs['post_gid'] = post_gid
 
 
 def finish():
@@ -120,10 +136,18 @@ if __name__ == '__main__':
     logging.info(f"Mode: speed={speed}, k={k}, BWS={BWS}, INJURY={INJURY}, CUT_RESIDUAL={CUT_RESIDUAL}, output={file_name}")
     print(f"   Mode: speed={speed}, k={k}, BWS={BWS}, INJURY={INJURY}, CUT_RESIDUAL={CUT_RESIDUAL}, output={file_name}")
 
+    archive = None
+    archive_path = Path(file_name, 'memcpg_all_parameters.h5')
     if rank == 0:
         for directory in (file_name, STDP_DIR_LEFT, STDP_DIR_RIGHT):
             os.makedirs(directory, exist_ok=True)
         print(f"   ✅ Output directory: {file_name}")
+        with NamedTemporaryFile(prefix='.memcpg-', suffix='.partial.h5', dir=file_name, delete=False) as pending:
+            pending_path = Path(pending.name)
+        archive = hdf5.File(pending_path, 'w')
+        archive.attrs['format'] = 'memCPG consolidated run'
+        archive.attrs['format_version'] = 1
+        archive.attrs['complete'] = False
 
     print(f"   Feedback gains: Ia={IA_WEIGHT_SCALE}, Ib inhibition={IB_INHIB_WEIGHT_SCALE}")
     print(f"   Step inputs: {STEP_INPUTS} (CUT schedule={SCHEDULE_CUT}, Ib schedule={SCHEDULE_IB})")
@@ -134,6 +158,9 @@ if __name__ == '__main__':
         logging.info(f"=== VERSION {i + 1} START ===")
 
         try:
+            version_archive = archive
+            if archive is not None and i:
+                version_archive = archive.create_group(f'versions/v{i}')
             print(f"   Creating CPG network...")
             random.seed(RANDOM_SEED + rank)
             np.random.seed(RANDOM_SEED + rank)
@@ -173,7 +200,9 @@ if __name__ == '__main__':
                 treadmill = TreadmillCoupling(h, pc, legs,
                                               float(os.environ.get('CPG_TREADMILL_DT_MS', '1')),
                                               time_sim, feedback=feedback)
-            save_run_metadata((LEG_L, LEG_R), treadmill)
+            save_run_metadata((LEG_L, LEG_R), treadmill, archive=version_archive)
+            if treadmill is not None and version_archive is not None:
+                treadmill.record_history = partial(append_treadmill_history, version_archive.create_group('mechanics'))
             feedback_cell_recorders = {}
             for leg, label in ((LEG_L, 'left'), (LEG_R, 'right')):
                 pools = (('Ia_int_E', leg.Ia_E), ('Ia_int_F', leg.Ia_F),
@@ -259,7 +288,7 @@ if __name__ == '__main__':
             logging.info("Simulation done")
 
             print(f"   💾 Saving results...")
-            save_joint_recordings(joints, i)
+            save_joint_recordings(joints, i, archive=version_archive)
             if treadmill is not None:
                 save_treadmill_recordings(treadmill, i)
 
@@ -288,40 +317,44 @@ if __name__ == '__main__':
 
             if rank == 0:
                 t_arr = np.arange(0.0, time_sim + h.dt * 0.5, h.dt, dtype=np.float32)
+                time_data = version_archive.create_dataset('electrical_time_ms', data=t_arr, compression='gzip')
+                time_data.attrs['units'] = 'ms'
                 with open(f'./{file_name}/time.txt', 'w') as time_file:
                     for time_val in t_arr:
                         time_file.write(str(time_val) + "\n")
                 del t_arr
 
+            save_trace = partial(spikeout, archive=version_archive)
+            save_spike_times = partial(generator_spikeout, archive=version_archive)
             for group, recorder in zip(LEG_L.musclegroups, musclerecorders_l):
-                spikeout(group[k_nrns], group[k_name], i, recorder, "left")
+                save_trace(group[k_nrns], group[k_name], i, recorder, "left")
             for group, recorder in zip(LEG_L.motogroups, motorecorders_mem_l):
-                spikeout(group[k_nrns], 'mem_{}'.format(group[k_name]), i, recorder, "left")
+                save_trace(group[k_nrns], 'mem_{}'.format(group[k_name]), i, recorder, "left")
             for group, recorder in zip(LEG_L.affgroups, affrecorders_l):
-                spikeout(group[k_nrns], group[k_name], i, recorder, "left")
+                save_trace(group[k_nrns], group[k_name], i, recorder, "left")
             for group, recorder in zip(LEG_L.intgroups, recorders_l):
-                spikeout(group[k_nrns], group[k_name], i, recorder, "left")
+                save_trace(group[k_nrns], group[k_name], i, recorder, "left")
             for group, recorder in zip(LEG_L.musclegroups, force_recorders_l):
-                spikeout(group[k_nrns], 'force_{}'.format(group[k_name]), i, recorder, "left")
+                save_trace(group[k_nrns], 'force_{}'.format(group[k_name]), i, recorder, "left")
             for group, recorder in zip(LEG_L.musclegroups, muscle_units_recorders_l):
-                spikeout(group[k_nrns], 'units_{}'.format(group[k_name]), i, recorder, "left")
+                save_trace(group[k_nrns], 'units_{}'.format(group[k_name]), i, recorder, "left")
             for group, recorder in zip(LEG_L.musclegroups, muscle_am_recorders_l):
-                spikeout(group[k_nrns], 'am_{}'.format(group[k_name]), i, recorder, "left")
+                save_trace(group[k_nrns], 'am_{}'.format(group[k_name]), i, recorder, "left")
 
             for group, recorder in zip(LEG_R.musclegroups, musclerecorders_r):
-                spikeout(group[k_nrns], group[k_name], i, recorder, "right")
+                save_trace(group[k_nrns], group[k_name], i, recorder, "right")
             for group, recorder in zip(LEG_R.motogroups, motorecorders_mem_r):
-                spikeout(group[k_nrns], 'mem_{}'.format(group[k_name]), i, recorder, "right")
+                save_trace(group[k_nrns], 'mem_{}'.format(group[k_name]), i, recorder, "right")
             for group, recorder in zip(LEG_R.affgroups, affrecorders_r):
-                spikeout(group[k_nrns], group[k_name], i, recorder, "right")
+                save_trace(group[k_nrns], group[k_name], i, recorder, "right")
             for group, recorder in zip(LEG_R.intgroups, recorders_r):
-                spikeout(group[k_nrns], group[k_name], i, recorder, "right")
+                save_trace(group[k_nrns], group[k_name], i, recorder, "right")
             for group, recorder in zip(LEG_R.musclegroups, force_recorders_r):
-                spikeout(group[k_nrns], 'force_{}'.format(group[k_name]), i, recorder, "right")
+                save_trace(group[k_nrns], 'force_{}'.format(group[k_name]), i, recorder, "right")
             for group, recorder in zip(LEG_R.musclegroups, muscle_units_recorders_r):
-                spikeout(group[k_nrns], 'units_{}'.format(group[k_name]), i, recorder, "right")
+                save_trace(group[k_nrns], 'units_{}'.format(group[k_name]), i, recorder, "right")
             for group, recorder in zip(LEG_R.musclegroups, muscle_am_recorders_r):
-                spikeout(group[k_nrns], 'am_{}'.format(group[k_name]), i, recorder, "right")
+                save_trace(group[k_nrns], 'am_{}'.format(group[k_name]), i, recorder, "right")
 
             for leg, label in ((LEG_L, 'left'), (LEG_R, 'right')):
                 if bs_cmd is not None:
@@ -333,11 +366,11 @@ if __name__ == '__main__':
                     for pathway, gids in (('Ia', leg.gener_Iagids), ('Ib', leg.gener_Ibgids),
                                           ('CUT', cut_gids), ('BS', command_gids)):
                         gid_set = set(gids)
-                        generator_spikeout([(gid, vec) for gid, vec in leg.gen_spike_vectors
+                        save_spike_times([(gid, vec) for gid, vec in leg.gen_spike_vectors
                                             if gid in gid_set], pathway, i, label)
                 for (recorded_leg, pool_name), vectors in feedback_cell_recorders.items():
                     if recorded_leg == label:
-                        generator_spikeout(vectors, pool_name, i, label)
+                        save_spike_times(vectors, pool_name, i, label)
 
             # spikeout(cpg_ex.gener_Ibgids, 'vel', i, vel_vecs_recorders)
             # spikeout(cpg_ex.gener_Ibgids, 'v0', i, v0_vecs_recorders)
@@ -353,8 +386,10 @@ if __name__ == '__main__':
             gc.collect()
 
             logging.info(f"      Saving STDP weight changes...")
-            save_stdp_weights(LEG_L, STDP_DIR_LEFT, i)
-            save_stdp_weights(LEG_R, STDP_DIR_RIGHT, i)
+            save_stdp_weights(LEG_L, STDP_DIR_LEFT, i, version_archive)
+            save_stdp_weights(LEG_R, STDP_DIR_RIGHT, i, version_archive)
+            if archive is not None:
+                archive.flush()
 
             print(f"   ✅ All results saved successfully")
             logging.info("Results recorded")
@@ -362,6 +397,8 @@ if __name__ == '__main__':
             print(f"🏁 [rank {rank}] VERSION {i + 1} COMPLETED SUCCESSFULLY")
 
         except Exception as version_error:
+            if archive is not None:
+                archive.close()
             print(f"❌ [rank {rank}] VERSION {i + 1} FAILED: {version_error}")
             logging.error(f"Version {i + 1} error: {version_error}")
             import traceback
@@ -369,6 +406,12 @@ if __name__ == '__main__':
             print(f"Traceback: {traceback.format_exc()}")
             raise
 
+    if archive is not None:
+        archive.attrs['complete'] = True
+        archive.close()
+        pending_path.chmod(S_IMODE(Path(file_name, 'run_config.json').stat().st_mode))
+        pending_path.replace(archive_path)
+        print(f'   ✅ Consolidated results saved to {archive_path}')
     print(f"🏁 [rank {rank}] MAIN EXECUTION FINISHED")
     logging.info("=== MAIN EXECUTION END ===")
     finish()

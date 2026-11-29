@@ -160,6 +160,9 @@ class muscle(object):
         force = seg.F_fHill if math.isfinite(seg.activation_CaSP) else math.nan
         return force, seg.fiber_length_fHill, seg.velocity_fHill * 1000
 
+    def passive_fibre_force(self):
+        return self.muscle_unit(0.5).Fpassive_fHill
+
     def connect2target(self, target):
         '''
         NEURON staff

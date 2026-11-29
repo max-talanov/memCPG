@@ -14,6 +14,8 @@ PATH_ARMS_M = {'hip_E': -.004, 'hip_F': .004, 'knee_E': .003, 'knee_F': -.003}
 PEAK_FORCE_N = {'ankle_E': 8., 'ankle_F': 2.8, 'hip_E': 4., 'hip_F': 3.,
                 'knee_E': 4., 'knee_F': 3.}
 NEUTRAL_ANGLES = dict(zip(JOINTS, (-.25, .65, .65)))
+LEADING_ANGLE_OFFSETS = dict(zip(JOINTS, (-.08, .20, -.06)))
+REST_FIBRE_FRACTION = .6
 
 
 def source_path():
@@ -58,7 +60,7 @@ def make_force_scene(xml, controlled_mass_kg, exchange_ms, belt_mps):
 
 
 class TreadmillBody:
-    def __init__(self, path, exchange_ms, belt_mps):
+    def __init__(self, path, exchange_ms, belt_mps, leading_side='none'):
         import mujoco
 
         self.mj = mujoco
@@ -81,22 +83,39 @@ class TreadmillBody:
             for joint, joint_id in joints.items():
                 data.qpos[model.jnt_qposadr[joint_id]] = NEUTRAL_ANGLES[joint]
         mujoco.mj_forward(model, data)
-        low = min(float(data.geom_xpos[g, 2] - model.geom_size[g, 0]
-                        - model.geom_size[g, 1] * abs(data.geom_xmat[g, 8]))
-                  for geoms in self.paw_geoms.values() for g in geoms)
+        low = min(self._paw_bottom(side) for side in SIDES)
         model.geom_pos[self.belt_id, 2] = low + .0005
         mujoco.mj_forward(model, data)
         self.path_offset_m = np.array([
             0. if group.startswith('ankle') else .025 - data.ten_length[tendon]
             for (_, group), tendon in zip(self.pairs, self.tendon_ids)])
+        neutral_paths = self.lengths_mm()
+        neutral_paths = np.tile(neutral_paths.reshape(len(SIDES), -1).mean(axis=0), len(SIDES))
+        rest_fibres = REST_FIBRE_FRACTION * neutral_paths
+        if leading_side != 'none':
+            for joint, idx in self.joint_ids[leading_side].items():
+                data.qpos[model.jnt_qposadr[idx]] += LEADING_ANGLE_OFFSETS[joint]
+            mujoco.mj_forward(model, data)
+        self.rest_fibres_mm = rest_fibres
         self.metadata = {
             'source_xml_sha256': hashlib.sha256(source).hexdigest(), 'source_xml': str(path),
             'engine_version': mujoco.__version__, 'belt_mps': belt_mps, 'exchange_ms': exchange_ms,
             'pelvis': 'fixed supports', 'muscle_groups': self.names,
-            'controlled_mass_kg': controlled_mass, 'initial_angles_rad': NEUTRAL_ANGLES,
+            'controlled_mass_kg': controlled_mass, 'leading_side': leading_side,
+            'initial_angles_rad': {side: {joint: float(data.qpos[model.jnt_qposadr[idx]])
+                                          for joint, idx in joints.items()}
+                                   for side, joints in self.joint_ids.items()},
             'proximal_dlength_dangle_m': PATH_ARMS_M, 'peak_force_N': PEAK_FORCE_N,
+            'reference_path_length_mm': neutral_paths.tolist(),
+            'reference_fibre_length_mm': rest_fibres.tolist(),
             'initial_path_length_mm': self.lengths_mm().tolist(),
         }
+
+    def _paw_bottom(self, side):
+        model, data = self.model, self.data
+        return min(float(data.geom_xpos[g, 2] - model.geom_size[g, 0]
+                         - model.geom_size[g, 1] * abs(data.geom_xmat[g, 8]))
+                   for g in self.paw_geoms[side])
 
     def _controlled_mass(self, model):
         roots = {model.body(f'pelvis_m_{side}').id for side in SIDES}
@@ -125,7 +144,7 @@ class TreadmillBody:
             raise FloatingPointError('Non-finite MuJoCo joint state')
         return self.lengths_mm().tolist()
 
-    def sample(self, lengths, muscle_states, time_ms):
+    def sample(self, lengths, muscle_states, time_ms, passive_forces=None):
         row = {'time_ms': time_ms}
         model, data = self.model, self.data
         for side, joints in self.joint_ids.items():
@@ -144,11 +163,16 @@ class TreadmillBody:
                     forces[side] += wrench[0]
         for side, force in forces.items():
             row[f'{side}_contact_N'] = force
-        for name, length, (force, fibre, velocity) in zip(self.names, lengths, muscle_states):
+            row[f'{side}_paw_clearance_mm'] = 1000 * (self._paw_bottom(side) - model.geom_pos[self.belt_id, 2])
+        for index, (name, length, (force, fibre, velocity)) in enumerate(zip(self.names, lengths, muscle_states)):
             row[f'{name}_path_length_mm'] = length
             row[f'{name}_fiber_length_mm'] = fibre
             row[f'{name}_fiber_velocity_mm_s'] = velocity
             row[f'{name}_force_N'] = force
+            row[f'{name}_fiber_stretch_mm'] = fibre - self.rest_fibres_mm[index]
+            row[f'{name}_fiber_stretch_fraction'] = fibre / self.rest_fibres_mm[index] - 1
+            if passive_forces is not None:
+                row[f'{name}_passive_fiber_force_N'] = passive_forces[index]
         return row
 
 
@@ -162,6 +186,7 @@ class TreadmillCoupling:
         self.master = int(pc.id()) == 0
         self.exchange_ms, self.tstop_ms = exchange_ms, tstop_ms
         self.feedback = feedback
+        self.record_history = None
         self.body = None
         self.history = defaultdict(list)
         self.metadata = self._on_master(self._make_body)
@@ -170,17 +195,22 @@ class TreadmillCoupling:
         self.counts = [len(leg.treadmill_muscles[group]) for leg in legs for group in GROUPS]
         self.pools = [tuple(pc.gid2cell(gid) for gid in leg.treadmill_muscles[group]
                             if pc.gid_exists(gid)) for leg in legs for group in GROUPS]
-        for cells, rest_mm, group in zip(self.pools, self.metadata['initial_path_length_mm'], GROUPS * len(legs)):
+        for cells, rest_mm, fibre_mm, path_mm, group in zip(
+                self.pools, self.metadata['reference_path_length_mm'], self.metadata['reference_fibre_length_mm'],
+                self.metadata['initial_path_length_mm'], GROUPS * len(legs)):
             for cell in cells:
-                cell.configure_mechanics(rest_mm, fiber_length_mm=.6*rest_mm)
+                cell.configure_mechanics(rest_mm, fiber_length_mm=fibre_mm)
+                cell.set_musculotendon_length(path_mm)
                 for segment in cell.muscle_unit:
                     segment.p0_fHill = PEAK_FORCE_N[group]
 
     def _make_body(self):
+        from constants import TREADMILL_LEADING_SIDE
+
         belt_mps = float(os.environ.get('CPG_BELT_MPS', '.2'))
         if not math.isfinite(belt_mps) or belt_mps < 0:
             raise ValueError('CPG_BELT_MPS must be finite and non-negative')
-        self.body = TreadmillBody(source_path(), self.exchange_ms, belt_mps)
+        self.body = TreadmillBody(source_path(), self.exchange_ms, belt_mps, TREADMILL_LEADING_SIDE)
         return self.body.metadata
 
     def _on_master(self, operation):
@@ -196,11 +226,11 @@ class TreadmillCoupling:
         return value
 
     def _collect(self):
-        local = np.zeros((len(self.pools), 3))
+        local = np.zeros((len(self.pools), 4))
         invalid = 0.
         for idx, cells in enumerate(self.pools):
             for cell in cells:
-                sample = cell.mechanical_state()
+                sample = (*cell.mechanical_state(), cell.passive_fibre_force())
                 if not np.isfinite(sample).all() or sample[0] < 0:
                     invalid = 1.
                 else:
@@ -210,19 +240,22 @@ class TreadmillCoupling:
         reduced = np.array(vector.to_python())
         if reduced[-1]:
             raise FloatingPointError('Non-finite muscle state or negative tension')
-        return reduced[:-1].reshape(-1, 3) / np.asarray(self.counts)[:, None]
+        return reduced[:-1].reshape(-1, 4) / np.asarray(self.counts)[:, None]
 
     def _sample_and_step(self, time_ms, muscle_states, advance):
         lengths = (self.body.step(muscle_states[:, 0]) if advance
                    else self.body.lengths_mm().tolist())
         if not math.isclose(self.body.data.time * 1000, time_ms, rel_tol=0, abs_tol=1e-6):
             raise RuntimeError('MuJoCo did not reach the requested time; physics may have reset')
-        row = self.body.sample(lengths, muscle_states, time_ms)
+        row = self.body.sample(lengths, muscle_states[:, :3], time_ms, muscle_states[:, 3])
         currents = None
         if self.feedback is not None:
             currents = self.feedback.update(row, time_ms, min(time_ms + self.exchange_ms, self.tstop_ms))
         for key, value in row.items():
             self.history[key].append(value)
+        if self.record_history is not None and (
+                len(self.history['time_ms']) % 256 == 0 or math.isclose(time_ms, self.tstop_ms, abs_tol=1e-9)):
+            self.record_history(self)
         return lengths, currents
 
     def run(self, use_psolve):

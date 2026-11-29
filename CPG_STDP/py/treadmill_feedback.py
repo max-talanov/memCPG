@@ -110,11 +110,11 @@ class TreadmillReceptors:
     IA_NA_PER_HZ = .012
     IA_MAX_NA = .95
     HIP_IA_REST_NA = .20
-    HIP_IA_LENGTH_NA_PER_MM = .85
-    HIP_IA_VELOCITY_NA_PER_MM_S = .018
+    HIP_IA_STRETCH_THRESHOLD = .02
+    HIP_IA_FULL_STRETCH = .40
+    HIP_IA_VELOCITY_NA_PER_MM_S = .008
 
     def __init__(self, legs):
-        self.rest_length = {}
         self.clamps = {}
         for side, leg in zip(SIDES, legs):
             for name in ('CV', 'Ia_aff_E', 'Ia_aff_F', 'Ib_aff_E', 'Ib_aff_F', 'Ia_hip_F'):
@@ -128,7 +128,8 @@ class TreadmillReceptors:
                          'ib_full_scale_fraction': IB_FULL_SCALE_FRACTION,
                          'ia_nA_per_Hz': self.IA_NA_PER_HZ, 'ia_max_nA': self.IA_MAX_NA,
                          'hip_ia_rest_nA': self.HIP_IA_REST_NA,
-                         'hip_ia_length_nA_per_mm': self.HIP_IA_LENGTH_NA_PER_MM,
+                         'hip_ia_stretch_threshold_fraction': self.HIP_IA_STRETCH_THRESHOLD,
+                         'hip_ia_full_stretch_fraction': self.HIP_IA_FULL_STRETCH,
                          'hip_ia_velocity_nA_per_mm_s': self.HIP_IA_VELOCITY_NA_PER_MM_S}
 
     @staticmethod
@@ -146,17 +147,17 @@ class TreadmillReceptors:
                 currents[f'{side}_Ib_{phase}_current_nA'] = load_rate(
                     relative_tension(row, side, phase), IB_THRESHOLD_FRACTION, IB_FULL_SCALE_FRACTION, self.IB_MAX_NA)
                 group = f'{side}_ankle_{phase}'
-                length = row[f'{group}_fiber_length_mm']
-                rest = self.rest_length.setdefault(group, length)
+                stretch_mm = row[f'{group}_fiber_stretch_mm']
                 velocity = row[f'{group}_fiber_velocity_mm_s']
-                spindle_drive = (IA_BASE_RATE_HZ + IA_LENGTH_GAIN_HZ_PER_MM * (length - rest)
+                spindle_drive = (IA_BASE_RATE_HZ + IA_LENGTH_GAIN_HZ_PER_MM * stretch_mm
                                  + IA_VELOCITY_GAIN_HZ_PER_MM_S * velocity)
                 currents[f'{side}_Ia_{phase}_current_nA'] = min(self.IA_MAX_NA, max(0., spindle_drive * self.IA_NA_PER_HZ))
             group = f'{side}_hip_F'
-            length = row[f'{group}_fiber_length_mm']
-            stretch = length - self.rest_length.setdefault(group, length)
+            stretch = row[f'{group}_fiber_stretch_fraction']
             velocity = row[f'{group}_fiber_velocity_mm_s']
-            drive = (self.HIP_IA_REST_NA + self.HIP_IA_LENGTH_NA_PER_MM * stretch
+            stretch_drive = load_rate(stretch, self.HIP_IA_STRETCH_THRESHOLD, self.HIP_IA_FULL_STRETCH,
+                                      self.IA_MAX_NA - self.HIP_IA_REST_NA)
+            drive = (self.HIP_IA_REST_NA + stretch_drive
                      + self.HIP_IA_VELOCITY_NA_PER_MM_S * velocity)
             currents[f'{side}_Ia_hip_F_current_nA'] = min(self.IA_MAX_NA, max(0., drive))
         row.update(currents)

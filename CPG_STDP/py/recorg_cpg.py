@@ -1,4 +1,5 @@
 from constants import *
+from contextlib import contextmanager
 from dataclasses import asdict
 import json
 import hashlib
@@ -8,7 +9,19 @@ import neuron
 OVERVIEW_ORDER = ("RG_F", "RG_E", "InF", "InE", "V2a", "V0v", "V0d", "V3f")
 
 
-def save_run_metadata(legs=(), treadmill=None):
+@contextmanager
+def recording_output(path, archive, destination):
+    with hdf5.File(path, 'w') as output:
+        yield output
+        if archive is not None:
+            group = archive.create_group(destination)
+            for name, value in output.attrs.items():
+                group.attrs[name] = value
+            for name in output:
+                output.copy(name, group)
+
+
+def save_run_metadata(legs=(), treadmill=None, archive=None):
     if rank != 0:
         return
     source_dir = Path(__file__).resolve().parent
@@ -43,7 +56,9 @@ def save_run_metadata(legs=(), treadmill=None):
         }
     if NEURAL_FEEDBACK:
         metadata['neural_feedback'] = {'cut_rg_scale': NEURAL_CUT_RG_SCALE,
+                                       'cut_rg_stdp_enabled': False,
                                        'ib_rg_scale': NEURAL_IB_RG_SCALE, 'ib_mn_scale': NEURAL_IB_MN_SCALE,
+                                       'flexor_ib_rg_enabled': False, 'flexor_ib_mn_excitation_enabled': False,
                                        'rg_inhibition_weight': NEURAL_RG_INHIB_WEIGHT,
                                        'extensor_tonic_nA': NEURAL_TONIC_NA,
                                        'flexor_tonic_nA': NEURAL_TONIC_NA * FLEXOR_TONIC_RATIO,
@@ -51,8 +66,33 @@ def save_run_metadata(legs=(), treadmill=None):
                                        'hip_ia_rg_weight': HIP_IA_RG_WEIGHT, 'hip_ia_scale': HIP_IA_SCALE}
     if treadmill is not None:
         metadata['treadmill'] = treadmill.metadata
-    with open(os.path.join(file_name, 'run_config.json'), 'w') as output:
-        json.dump(metadata, output, indent=2, sort_keys=True)
+    config = json.dumps(metadata, indent=2, sort_keys=True)
+    Path(file_name, 'run_config.json').write_text(config, encoding='utf-8')
+    if archive is not None:
+        archive.create_dataset('metadata/run_config_json', data=config, dtype=hdf5.string_dtype('utf-8'))
+        archive.file.flush()
+
+
+def _treadmill_recording_attrs(group, treadmill):
+    group.attrs['model'] = json.dumps(treadmill.metadata)
+    group.attrs['sampling'] = ('Muscle tension used for the physics step; angles and paths at its end. '
+                               'Sensory commands are held over the next exchange interval.')
+    group.attrs['passive_fiber_force'] = 'Hill fibre component; not a separate force applied to MuJoCo.'
+
+
+def append_treadmill_history(group, treadmill):
+    end = len(treadmill.history['time_ms'])
+    if 'time_ms' not in group:
+        _treadmill_recording_attrs(group, treadmill)
+        for name in treadmill.history:
+            group.create_dataset(name, shape=(0,), maxshape=(None,), dtype='float64',
+                                 chunks=(256,), compression='gzip')
+    start = len(group['time_ms'])
+    for name, values in treadmill.history.items():
+        dataset = group[name]
+        dataset.resize((end,))
+        dataset[start:end] = values[start:end]
+    group.file.flush()
 
 
 def save_treadmill_recordings(treadmill, version):
@@ -60,9 +100,7 @@ def save_treadmill_recordings(treadmill, version):
         return
     stem = os.path.join(file_name, f'treadmill_v{version}')
     with hdf5.File(stem + '.hdf5', 'w') as output:
-        output.attrs['model'] = json.dumps(treadmill.metadata)
-        output.attrs['sampling'] = ('Muscle tension used for the physics step; angles and paths at its end. '
-                                    'Sensory commands are held over the next exchange interval.')
+        _treadmill_recording_attrs(output, treadmill)
         for name, values in treadmill.history.items():
             output.create_dataset(name, data=np.asarray(values), compression='gzip')
     plot_treadmill_history(treadmill.history, stem + '.png')
@@ -110,7 +148,7 @@ def plot_treadmill_history(history, path, title='Supported hindlimbs · force-dr
     figure.savefig(path, dpi=150)
 
 
-def save_joint_recordings(joints, version):
+def save_joint_recordings(joints, version, archive=None):
     """Save mechanics on its own exchange grid, with explicit units/parameters."""
     if rank != 0:
         return
@@ -118,7 +156,7 @@ def save_joint_recordings(joints, version):
         if not joint.history:
             continue
         stem = os.path.join(file_name, f'joint_{joint.name}_v{version}')
-        with hdf5.File(stem + '.hdf5', 'w') as output:
+        with recording_output(stem + '.hdf5', archive, f'joint_mechanics/{joint.name}') as output:
             output.attrs['parameters_si'] = json.dumps(asdict(joint.model.parameters))
             output.attrs['force_aggregation'] = 'population mean of representative units'
             output.attrs['exchange_ms'] = JOINT_EXCHANGE_MS
@@ -420,7 +458,7 @@ def velocity_record(gids, attr='_ref_vel'):
     return vecs
 
 
-def spikeout(pool, name, version, v_vec, leg):
+def spikeout(pool, name, version, v_vec, leg, archive=None):
     ''' Reports simulation results
       Parameters
       ----------
@@ -446,7 +484,7 @@ def spikeout(pool, name, version, v_vec, leg):
         bs_offset = int(1000 / bs_fr) * 40
         step_width = one_step_time * 40
         fname = f'./{file_name}/{name}_sp_{speed}_CVs_{CV_number}_bs_{bs_fr}_{leg}.hdf5'
-        with hdf5.File(fname, 'w') as file:
+        with recording_output(fname, archive, f'signals/{Path(fname).stem}') as file:
             if STEP_INPUTS != 'scheduled':
                 file.attrs['trace_layout'] = 'continuous'
                 file.attrs['start_ms'] = bs_offset * h.dt
@@ -486,7 +524,7 @@ def cell_output_spike_record(pool):
     return netcons, vectors
 
 
-def generator_spikeout(gen_vecs, name, version, leg):
+def generator_spikeout(gen_vecs, name, version, leg, archive=None):
     """
     Saves generator spike times
     Parameters
@@ -526,7 +564,8 @@ def generator_spikeout(gen_vecs, name, version, leg):
                     f'{gen_dir}/gen_{gid}_rank{source_rank}_'
                     f'sp_{speed}_CVs_{CV_number}_bs_{bs_fr}_{leg}_v{version}.hdf5'
                 )
-                with hdf5.File(fname, 'w') as f:
+                destination = f'spikes/{name}_generators/{Path(fname).stem}'
+                with recording_output(fname, archive, destination) as f:
                     f.create_dataset(
                         'spike_times',
                         data=np.array(spikes, dtype=np.float32),

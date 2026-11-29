@@ -110,6 +110,9 @@ STEP_INPUT_MODES = ('scheduled', 'cut-only', 'ib-only', 'none', 'feedback', 'fee
 if STEP_INPUTS not in STEP_INPUT_MODES:
     raise ValueError(f'CPG_STEP_INPUTS must be one of: {", ".join(STEP_INPUT_MODES)}')
 NEURAL_FEEDBACK = STEP_INPUTS == 'neural'
+TREADMILL_LEADING_SIDE = os.environ.get('CPG_LEADING_SIDE', 'L' if NEURAL_FEEDBACK else 'none')
+if TREADMILL_LEADING_SIDE not in {'L', 'R', 'none'}:
+    raise ValueError('CPG_LEADING_SIDE must be L, R or none')
 NEURAL_CUT_RG_SCALE = .25
 NEURAL_IB_RG_SCALE = .003
 NEURAL_IB_MN_SCALE = .02

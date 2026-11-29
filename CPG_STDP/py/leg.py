@@ -212,8 +212,8 @@ class LEG:
         ib_rg_scale = NEURAL_IB_RG_SCALE if NEURAL_FEEDBACK else 1.
         self._scaled(ib_rg_scale * scales["ib_rg"], lambda: connectcells(
             self, self.Ib_aff_E, self.RG_E, weight=w_Ib, delay=3, stdptype=stdp_Ib))
-        self._scaled(ib_rg_scale, lambda: connectcells(
-            self, self.Ib_aff_F, self.RG_F, weight=w_Ib, delay=3, stdptype=stdp_Ib))
+        if not NEURAL_FEEDBACK:
+            connectcells(self, self.Ib_aff_F, self.RG_F, weight=w_Ib, delay=3, stdptype=stdp_Ib)
 
         for layer in range(CV_number):
             for gen_gid in self.dict_CV_gener[layer]:
@@ -229,15 +229,20 @@ class LEG:
         w_cut = w_cut_plantar * cut_factor
         cut_stdp = cut_recovery_stdp(w_Ib, w_cut) or dict(
             stdp_wmax=w_cut * STDP_MAX_WEIGHT_FACTOR, stdp_hebbwt=w_cut * STDP_HEBB_STEP_FRACTION)
+        first_cut_stdp = len(self.stdpmechs)
         for layer in range(CV_number):
             self._scaled(cut_factor, lambda: connectcells(
                 self, self.dict_CV_pool[layer], self.dict_RG_E[layer], w_cut_plantar, 3,
                 stdptype=stdp_CV, **cut_stdp))
+        if NEURAL_FEEDBACK:
+            for synapse in self.stdpmechs[first_cut_stdp:]:
+                synapse.STDPon = 0
 
         '''Ib2motor'''
         ib_mn_scale = NEURAL_IB_MN_SCALE if NEURAL_FEEDBACK else 1.
         self._scaled(ib_mn_scale * scales["ib_mn"], lambda: connectcells(self, self.Ib_aff_E, self.mns_E, 1.55, 2))
-        self._scaled(ib_mn_scale, lambda: connectcells(self, self.Ib_aff_F, self.mns_F, 1.55, 2))
+        if not NEURAL_FEEDBACK:
+            connectcells(self, self.Ib_aff_F, self.mns_F, 1.55, 2)
 
         for layer in range(CV_number):
             '''Internal to RG topology'''
