@@ -18,6 +18,7 @@ LEADING_ANGLE_OFFSETS = dict(zip(JOINTS, (-.08, .20, -.06)))
 REST_FIBRE_FRACTION = .6
 PELVIS_UNLOADED_DROP_M = .01
 PELVIS_JOINT = 'pelvis_slide_z'
+HINGE_DAMPING = {'hip': .0003, 'knee': .0003, 'ankle': .0001, 'toe': .0001}
 
 
 def source_path():
@@ -62,6 +63,11 @@ def make_force_scene(xml, controlled_mass_kg, exchange_ms, belt_mps):
     actuators = ET.SubElement(root, 'actuator')
     tendons = root.find('tendon')
     for side in SIDES:
+        for joint, damping in HINGE_DAMPING.items():
+            name = f'toe_m_jnt_{side}' if joint == 'toe' else f'{joint}_m_{side}'
+            hinge = world.find(f".//joint[@name='{name}']")
+            hinge.set('armature', '0')
+            hinge.set('damping', str(damping))
         toe = world.find(f".//joint[@name='toe_m_jnt_{side}']")
         toe.set('stiffness', '.004')
         for group in GROUPS:
@@ -124,6 +130,7 @@ class TreadmillBody:
             'source_xml_sha256': hashlib.sha256(source).hexdigest(), 'source_xml': str(path),
             'engine_version': mujoco.__version__, 'belt_mps': belt_mps, 'exchange_ms': exchange_ms,
             'pelvis': 'shared vertical slide with passive spring and damper',
+            'hinge_damping_Nm_s_per_rad': HINGE_DAMPING, 'hinge_armature_kg_m2': 0.,
             'pelvis_support': {'unloaded_drop_mm': 1000 * PELVIS_UNLOADED_DROP_M,
                                'stiffness_N_per_m': float(model.jnt_stiffness[pelvis_joint]),
                                'damping_N_s_per_m': float(model.dof_damping[self.pelvis_dof])},

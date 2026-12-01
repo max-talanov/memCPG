@@ -310,9 +310,10 @@ class LEG:
 
     def add_neural_locomotor_inputs(self):
         self.Ia_hip_F = addpool(self, self.nAff, 'Ia_hip_F', 'aff')
-        self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
-            self, self.Ia_hip_F, self.RG_F, HIP_IA_RG_WEIGHT, 2,
-            pre_name='Ia_hip_F', post_name='RG_F', N=12))
+        for target_name, target in (('RG_F', self.RG_F), ('InF', self.InF)):
+            self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
+                self, self.Ia_hip_F, target, HIP_IA_RG_WEIGHT, 2,
+                pre_name='Ia_hip_F', post_name=target_name, N=12))
 
         for pool, conductance, tonic_nA in ((self.RG_E, 0., NEURAL_TONIC_NA),
                                            (self.RG_F, FLEXOR_NAP_GBAR, NEURAL_TONIC_NA * FLEXOR_TONIC_RATIO)):

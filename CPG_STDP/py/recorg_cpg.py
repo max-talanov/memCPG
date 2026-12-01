@@ -63,7 +63,8 @@ def save_run_metadata(legs=(), treadmill=None, archive=None):
                                        'extensor_tonic_nA': NEURAL_TONIC_NA,
                                        'flexor_tonic_nA': NEURAL_TONIC_NA * FLEXOR_TONIC_RATIO,
                                        'flexor_nap_S_per_cm2': FLEXOR_NAP_GBAR,
-                                       'hip_ia_rg_weight': HIP_IA_RG_WEIGHT, 'hip_ia_scale': HIP_IA_SCALE}
+                                       'hip_ia_rg_weight': HIP_IA_RG_WEIGHT,
+                                       'hip_ia_InF_weight': HIP_IA_RG_WEIGHT, 'hip_ia_scale': HIP_IA_SCALE}
     if treadmill is not None:
         metadata['treadmill'] = treadmill.metadata
     config = json.dumps(metadata, indent=2, sort_keys=True)

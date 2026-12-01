@@ -62,7 +62,7 @@ class interneuron(object):
         '''
         self.soma = h.Section(name='soma', cell=self)
         self.axon = h.Section(name='axon', cell=self)
-        self.dend = [h.Section(name='dend[%d]' % i) for i in range(random.randint(5, 10))]
+        self.dend = [h.Section(name='dend[%d]' % i, cell=self) for i in range(random.randint(5, 10))]
         for sec in self.dend:
             sec.connect(self.soma(0.5))
         self.axon.connect(self.soma(1))

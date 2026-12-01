@@ -244,37 +244,25 @@ def _scale_connections_by_name(leg_obj, src_pools, dst_pools,
     """
     src_set = set(src_pools)
 
-    # Map the unique Python object IDs of destination cells to their network GIDs
-    cell_to_gid: dict = {}
-    for gid in dst_pools:
-        if pc.gid_exists(gid):
-            cell_to_gid[id(pc.gid2cell(gid))] = gid
+    targets = {pc.gid2cell(gid) for gid in dst_pools if pc.gid_exists(gid)}
 
     updated = 0
     # Iterate through all NetCons in the leg object
     for nc in leg_obj.netcons:
-        try:
-            pre_gid = int(nc.srcgid())
-            # Skip if the source neuron is not in our target set
-            if pre_gid not in src_set:
-                continue
-
-            syn = nc.syn()
-            if syn is None:
-                continue
-
-            seg = syn.get_segment()
-            if seg is None:
-                continue
-
-            post_cell = seg.sec.cell()
-            # If the post-synaptic cell is in our destination pool, update the weight
-            if id(post_cell) in cell_to_gid:
-                nc.weight[0] = new_weight
-                updated += 1
-        except Exception:
-            # Silently ignore NetCons that don't have the expected methods/attributes
-            pass
+        if int(nc.srcgid()) not in src_set:
+            continue
+        syn = nc.syn()
+        if syn is None:
+            continue
+        seg = syn.get_segment()
+        if seg is None:
+            continue
+        post_cell = seg.sec.cell()
+        if post_cell is None:
+            raise RuntimeError(f'{label}: postsynaptic section {seg.sec.name()} has no owning cell')
+        if post_cell in targets:
+            nc.weight[0] = new_weight
+            updated += 1
 
     logger.info("  %-30s: %d NetCons updated -> weight=%.3f", label, updated, new_weight)
     return updated
