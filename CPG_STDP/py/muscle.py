@@ -1,9 +1,7 @@
 from neuron import h
-import random
+import math
 
 h.load_file('stdlib.hoc')  # for h.lambda_f
-
-import random
 
 
 class muscle(object):
@@ -17,22 +15,25 @@ class muscle(object):
         list of excitatory synapses
     '''
 
-    def __init__(self):
+    def __init__(self, n_synapses=80, nseg=3):
         self.all = None
+        self._secs = None
         self.soma = None
         self.muscle_unit = None
+        self._n_synapses = n_synapses
+        self._nseg = nseg
         self.topol()
         self.subsets()
         self.geom()
         self.geom_nseg()
         self.biophys()
+        self.configure_mechanics(5.0)
         self.synlistex = []
         self.synlistinh = []
         self.synapses()
 
-        def __del__(self):
-            # print 'delete ', self
-            pass
+    def __del__(self):
+        pass
 
     def topol(self):
         '''
@@ -44,13 +45,12 @@ class muscle(object):
 
     def subsets(self):
         '''
-        NEURON staff
-        adds sections in NEURON SectionList
+        NEURON staff: add only our sections (no global h.allsec() scan).
         '''
+        self._secs = [self.muscle_unit, self.soma]
         self.all = h.SectionList()
-        for sec in h.allsec():
-            if sec.cell() == self:  # проверяем, принадлежит ли секция текущему объекту
-                self.all.append(sec)
+        for sec in self._secs:
+            self.all.append(sec)
 
     def geom(self):
         '''
@@ -65,8 +65,8 @@ class muscle(object):
         '''
         Calculates numder of segments in section
         '''
-        for sec in self.all:
-            sec.nseg = 3 #int((sec.L/(0.1*h.lambda_f(100)) + .9)/2.)*2 + 1
+        for sec in self._secs:
+            sec.nseg = self._nseg  # int((sec.L/(0.1*h.lambda_f(100)) + .9)/2.)*2 + 1
 
     def biophys(self):
         '''
@@ -95,7 +95,16 @@ class muscle(object):
         # CaSP и fHill в muscle_unit:
         self.muscle_unit.insert('CaSP')
         self.muscle_unit.insert('fHill')
-        self.muscle_unit.insert('xm')
+        # Explicit mechanical variables replace the old Cl/Mg transport.
+        try:
+            for seg in self.muscle_unit:
+                h.setpointer(seg._ref_fiber_length_fHill, 'fiber_length', seg.CaSP)
+                h.setpointer(seg._ref_activation_CaSP, 'activation', seg.fHill)
+        except (AttributeError, LookupError) as error:
+            raise RuntimeError(
+                'Recompile NEURON mechanisms: nrnivmodl mod_files '
+                '(the muscle now requires explicit length/activation pointers)'
+            ) from error
         # self.muscle_unit.insert('extracellular')
 
         # self.muscle_unit.ena = 50
@@ -127,6 +136,33 @@ class muscle(object):
 
         self.soma.insert('extracellular')
 
+    def configure_mechanics(self, rest_length_mm, fiber_length_mm=3.0):
+        """Set positive reference lengths without changing electrical geometry."""
+        if (not math.isfinite(rest_length_mm) or not math.isfinite(fiber_length_mm)
+                or fiber_length_mm <= 0 or rest_length_mm <= fiber_length_mm):
+            raise ValueError('Musculotendon rest length must exceed the positive fibre length')
+        self.rest_length_mm = rest_length_mm
+        for seg in self.muscle_unit:
+            seg.fiber_length0_fHill = fiber_length_mm
+            seg.tendon_slack_length_fHill = rest_length_mm - fiber_length_mm
+            seg.fiber_length0_CaSP = fiber_length_mm
+        self.set_musculotendon_length(rest_length_mm)
+
+    def set_musculotendon_length(self, length_mm):
+        if not math.isfinite(length_mm) or length_mm <= 0:
+            raise ValueError('Musculotendon length must be finite and positive')
+        for seg in self.muscle_unit:
+            seg.length_fHill = length_mm
+
+    def mechanical_state(self):
+        """Tendon tension (N), fibre length (mm), fibre velocity (mm/s)."""
+        seg = self.muscle_unit(0.5)
+        force = seg.F_fHill if math.isfinite(seg.activation_CaSP) else math.nan
+        return force, seg.fiber_length_fHill, seg.velocity_fHill * 1000
+
+    def passive_fibre_force(self):
+        return self.muscle_unit(0.5).Fpassive_fHill
+
     def connect2target(self, target):
         '''
         NEURON staff
@@ -148,17 +184,22 @@ class muscle(object):
         '''
         Adds synapses
         '''
-        
-        for i in range(100):
-            s = h.ExpSyn(self.muscle_unit(0.5))  # Exsitatory
+
+        loc = self.muscle_unit(0.5)
+        ExpSyn = h.ExpSyn
+        Exp2Syn = h.Exp2Syn
+        syn_ex_append = self.synlistex.append
+        syn_in_append = self.synlistinh.append
+        for i in range(self._n_synapses):
+            s = ExpSyn(loc)  # Exsitatory
             s.tau = 0.2
             s.e = 55
-            self.synlistex.append(s)
-            s = h.Exp2Syn(self.muscle_unit(0.5))  # Inhibitory
+            syn_ex_append(s)
+            s = Exp2Syn(loc)  # Inhibitory
             s.tau1 = 0.6
             s.tau2 = 2.2
             s.e = -70
-            self.synlistinh.append(s)
+            syn_in_append(s)
             # s = h.ExpSyn(self.soma(0.5))  # Exsitatory
             # s.tau = 0.2
             # s.e = 55

@@ -7,8 +7,8 @@ NEURON {
 
 	::module 1::
 	RANGE k1, k2, k3, k4, k5, k6, k, k5i, k6i
-	RANGE Umax, Rmax, t1, t2, R, vth, U
-	RANGE phi0, phi1, phi2, phi3, phi4, phi
+	RANGE Umax, Rmax, t1, t2, R, vth
+	RANGE phi1, phi2, phi3, phi4
 
 	::module 2::
 	RANGE c1, c2, c3, c4, c5
@@ -16,9 +16,9 @@ NEURON {
 	RANGE acm, alpha, alpha1, alpha2, alpha3, beta, gamma
 
 	::simulation::
-	RANGE spk_index, t_axon, vm, R
-	USEION mg WRITE mgi VALENCE 2
-	USEION cl READ cli VALENCE -1
+	RANGE spk_index, t_axon, R
+	POINTER fiber_length
+	RANGE activation, fiber_length0, length_reference
 }
 
 PARAMETER {
@@ -60,6 +60,8 @@ PARAMETER {
 	vth = -40
 	spk_index = 0
 	t_axon = 0.01
+	fiber_length0 = 3 : mm, reference physical fibre length
+	length_reference = -8 : preserve the original phi() coordinate convention
 }
 
 STATE {
@@ -69,60 +71,52 @@ STATE {
 	CaB
 	CaT
 	AM
-	mgi
 }
 
 ASSIGNED {
 	v 	(mV)
 	R
-	t_shift
 	R_On
 	Spike_On
 	k5
 	k6
 	AMinf
 	AMtau
-	cli
-	spk[10000]
-	xm[2]
-	vm
+	fiber_length
+	last_spk	(ms)
 	acm
+	activation
 }
 
-BREAKPOINT { LOCAL i, tempR
+BREAKPOINT {
 
 	SPK_DETECT (v, t)
 	CaR (CaSR, t)
 
 	SOLVE state METHOD cnexp
 
-	xm[0]=xm[1]
-	xm[1]=cli
-
-	vm = (xm[1]-xm[0])/(dt*10^-3)
-
 	::isometric and isokinetic condition::
-	mgi = AM^alpha
+	set_activation()
 }
 
-DERIVATIVE state {
-	rate (cli, CaT, AM, t)
+DERIVATIVE state { LOCAL Uval
+	rate (length_reference + fiber_length - fiber_length0, CaT, AM, t)
 
-	CaSR' = -k1*CS0*CaSR + (k1*CaSR+k2)*CaSRCS - R + U(Ca)
+	Uval = U(Ca)
+	CaSR' = -k1*CS0*CaSR + (k1*CaSR+k2)*CaSRCS - R + Uval
 	CaSRCS' = k1*CS0*CaSR - (k1*CaSR+k2)*CaSRCS
 
-	Ca' = - k5*T0*Ca + (k5*Ca+k6)*CaT - k3*B0*Ca + (k3*Ca+k4)*CaB + R - U(Ca)
+	Ca' = - k5*T0*Ca + (k5*Ca+k6)*CaT - k3*B0*Ca + (k3*Ca+k4)*CaB + R - Uval
 	CaB' = k3*B0*Ca - (k3*Ca+k4)*CaB
 	CaT' = k5*T0*Ca - (k5*Ca+k6)*CaT
 
 	AM' = (AMinf -AM)/AMtau
-	mgi' = 0
 }
 
 PROCEDURE SPK_DETECT (v (mv), t (ms)) {
 	if (Spike_On == 0 && v > vth) {
 	Spike_On = 1
-	spk[spk_index] = t + t_axon
+	last_spk = t + t_axon
 	spk_index = spk_index + 1
 	R_On = 1
 	} else if (v < vth) {
@@ -130,8 +124,12 @@ PROCEDURE SPK_DETECT (v (mv), t (ms)) {
 	}
 }
 
-FUNCTION U (x) {
-	if (x >= 0) {U = Umax*(x^2*k^2/(1+x*k+x^2*k^2))^2}
+FUNCTION U (x) { LOCAL xk, xk2
+	if (x >= 0) {
+		xk = x*k
+		xk2 = xk*xk
+		U = Umax*(xk2/(1+xk+xk2))^2
+	}
 	else {U = 0}
 }
 
@@ -140,39 +138,40 @@ FUNCTION phi (x) {
 	else {phi = phi3*x + phi4}
 }
 
-PROCEDURE CaR (CaSR (M), t (ms)) { LOCAL i, tempR  ::Ca_Release::
+PROCEDURE CaR (CaSR (M), t (ms)) { LOCAL tempR, t_minus_last  ::Ca_Release::
 	if (R_On == 1) {
-    if (spk_index > 0){
-      tempR = tempR + CaSR*Rmax*(1-exp(-(t-spk[spk_index-1])/t1))*exp(-(t-spk[spk_index-1])/t2)
-    }
-    R = tempR
-    tempR = 0
+    if (last_spk > -1e9){
+      t_minus_last = t - last_spk
+      tempR = CaSR*Rmax*(1-exp(-t_minus_last/t1))*exp(-t_minus_last/t2)
+    } else { tempR = 0 }
+	if (t < last_spk) { tempR = 0 }
+	R = tempR
 	}
 	else {R = 0}
 }
 
-PROCEDURE rate (cli (M), CaT (M), AM (M), t(ms)) {
-	k5 = phi(cli)*k5i
+PROCEDURE rate (length_coordinate, CaT (M), AM (M), t(ms)) { LOCAL x
+	k5 = phi(length_coordinate)*k5i
 	k6 = k6i/(1 + SF_AM*AM)
-	AMinf = 0.5*(1+tanh(((CaT/T0)-c1)/c2))
-	AMtau = c3/(cosh(((CaT/T0)-c4)/(2*c5)))
+	x = CaT/T0
+	AMinf = 0.5*(1+tanh((x-c1)/c2))
+	AMtau = c3/(cosh((x-c4)/(2*c5)))
 }
 
-INITIAL {LOCAL i
+PROCEDURE set_activation() {
+	activation = AM^alpha
+}
+
+INITIAL {
 	CaSR = 0.0025  		:[M]
 	CaSRCS = 0			:[M]
 	Ca = 1e-10			:[M]
 	CaB = 0				:[M]
 	CaT = 0				:[M]
 	AM = 0				:[M]
-	mgi = 0
-
-	FROM i = 0 TO 9999 {
-	spk[i] = 0
-	}
-	FROM i = 0 TO 1 {
-	xm[i] = 0
-	}
+	set_activation()
+	last_spk = -1e9
 	spk_index = 0
 	R_On = 0
+	Spike_On = 0
 }

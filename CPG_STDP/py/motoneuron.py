@@ -52,7 +52,7 @@ class motoneuron(Axon):
         self.soma = h.Section(name='soma', cell=self)
         self.dend = h.Section(name='dend', cell=self)
         self.node[0].connect(self.soma(1))
-        self.node[-1].connect(self.soma(1))
+        # self.node[-1].connect(self.soma(1))
         self.dend.connect(self.soma(0))
         # self.muscle.muscle_unit.connect(self.axon.node[self.axon.axonnodes-1](1))
         # self.basic_shape()
@@ -83,9 +83,15 @@ class motoneuron(Axon):
         adds sections in NEURON SectionList
         '''
         self.all = h.SectionList()
-        for sec in h.allsec():
-            if sec.cell() == self:
-                self.all.append(sec=sec)
+        self.all.append(self.soma)
+        for sec in self.node:
+            self.all.append(sec)
+        for sec in self.MYSA:
+            self.all.append(sec)
+        for sec in self.FLUT:
+            self.all.append(sec)
+        for sec in self.STIN:
+            self.all.append(sec)
 
     def geom(self):
         '''
@@ -164,7 +170,7 @@ class motoneuron(Axon):
         nc: NEURON NetCon
             connection between neurons
         '''
-        nc = h.NetCon(self.node[-1](0.5)._ref_v, target, sec=self.node[-1])
+        nc = h.NetCon(self.node[0](0.5)._ref_v, target, sec=self.node[0])
         nc.threshold = -20
         return nc
 
@@ -172,7 +178,7 @@ class motoneuron(Axon):
         '''
         Adds synapses
         '''
-        for i in range(200):
+        for i in range(80):
             s = h.ExpSyn(self.soma(0.5))  # Excitatory
             s.tau = 0.2
             s.e = 50

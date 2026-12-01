@@ -1,4 +1,383 @@
 from constants import *
+from contextlib import contextmanager
+from dataclasses import asdict
+import json
+import hashlib
+from pathlib import Path
+import neuron
+
+OVERVIEW_ORDER = ("RG_F", "RG_E", "InF", "InE", "V2a", "V0v", "V0d", "V3f")
+
+
+@contextmanager
+def recording_output(path, archive, destination):
+    with hdf5.File(path, 'w') as output:
+        yield output
+        if archive is not None:
+            group = archive.create_group(destination)
+            for name, value in output.attrs.items():
+                group.attrs[name] = value
+            for name in output:
+                output.copy(name, group)
+
+
+def save_run_metadata(legs=(), treadmill=None, archive=None):
+    if rank != 0:
+        return
+    source_dir = Path(__file__).resolve().parent
+    sources = sorted(source_dir.glob('*.py')) + sorted((source_dir / 'mod_files').glob('*.mod'))
+    metadata = {
+        'neuron_version': neuron.__version__, 'mpi_ranks': nhost,
+        'random_seed': RANDOM_SEED, 'steps': step_number,
+        'step_inputs': {'mode': STEP_INPUTS, 'scheduled_cut': SCHEDULE_CUT,
+                        'scheduled_ib': SCHEDULE_IB, 'live_cut': LIVE_CUT, 'live_ib': LIVE_IB,
+                        'brainstem': ('tonic' if NEURAL_TONIC_NA else 'none') if NEURAL_FEEDBACK else 'startup_burst'},
+        'speed': speed, 'bs_fr': bs_fr, 'k': k, 'bws': BWS, 'injury': INJURY,
+        'tstop_ms': time_sim, 'electrical_dt_ms': 0.025,
+        'joint_enabled': JOINT_ENABLED, 'joint_exchange_ms': JOINT_EXCHANGE_MS,
+        'joint_parameters_si': asdict(JOINT_PARAMETERS),
+        'ia_scale': IA_WEIGHT_SCALE, 'ib_inhib_scale': IB_INHIB_WEIGHT_SCALE,
+        'ia_weights': {'mn': IA_MN_WEIGHT, 'rg': IA_RG_WEIGHT,
+                       'interneuron': IA_INTERNEURON_WEIGHT,
+                       'pattern': IA_PATTERN_WEIGHT, 'reciprocal': IA_RECIPROCAL_WEIGHT},
+        'ia_baseline_hz': IA_BASE_RATE_HZ,
+        'ia_generator': {'model': 'sampled_phase_accumulator',
+                         'input_per_afferent': True,
+                         'length_gain_hz_per_mm': IA_LENGTH_GAIN_HZ_PER_MM,
+                         'velocity_gain_hz_per_mm_s': IA_VELOCITY_GAIN_HZ_PER_MM_S,
+                         'update_ms': IA_UPDATE_MS},
+        'environment': {key: value for key, value in os.environ.items() if key.startswith('CPG_')},
+        'source_sha256': {str(path.relative_to(source_dir)): hashlib.sha256(path.read_bytes()).hexdigest()
+                          for path in sources},
+    }
+    if legs:
+        metadata['ia_spindles'] = {
+            'left' if leg.leg_l else 'right': leg.ia_spindle_map for leg in legs
+        }
+    if NEURAL_FEEDBACK:
+        metadata['neural_feedback'] = {'cut_rg_scale': NEURAL_CUT_RG_SCALE,
+                                       'cut_rg_stdp_enabled': False,
+                                       'ib_rg_scale': NEURAL_IB_RG_SCALE, 'ib_mn_scale': NEURAL_IB_MN_SCALE,
+                                       'flexor_ib_rg_enabled': False, 'flexor_ib_mn_excitation_enabled': False,
+                                       'rg_inhibition_weight': NEURAL_RG_INHIB_WEIGHT,
+                                       'extensor_tonic_nA': NEURAL_TONIC_NA,
+                                       'flexor_tonic_nA': NEURAL_TONIC_NA * FLEXOR_TONIC_RATIO,
+                                       'flexor_nap_S_per_cm2': FLEXOR_NAP_GBAR,
+                                       'hip_ia_rg_weight': HIP_IA_RG_WEIGHT,
+                                       'hip_ia_InF_weight': HIP_IA_RG_WEIGHT, 'hip_ia_scale': HIP_IA_SCALE}
+    if treadmill is not None:
+        metadata['treadmill'] = treadmill.metadata
+    config = json.dumps(metadata, indent=2, sort_keys=True)
+    Path(file_name, 'run_config.json').write_text(config, encoding='utf-8')
+    if archive is not None:
+        archive.create_dataset('metadata/run_config_json', data=config, dtype=hdf5.string_dtype('utf-8'))
+        archive.file.flush()
+
+
+def _treadmill_recording_attrs(group, treadmill):
+    group.attrs['model'] = json.dumps(treadmill.metadata)
+    group.attrs['sampling'] = ('Muscle tension used for the physics step; angles and paths at its end. '
+                               'Sensory commands are held over the next exchange interval.')
+    group.attrs['passive_fiber_force'] = 'Hill fibre component; not a separate force applied to MuJoCo.'
+
+
+def append_treadmill_history(group, treadmill):
+    end = len(treadmill.history['time_ms'])
+    if 'time_ms' not in group:
+        _treadmill_recording_attrs(group, treadmill)
+        for name in treadmill.history:
+            group.create_dataset(name, shape=(0,), maxshape=(None,), dtype='float64',
+                                 chunks=(256,), compression='gzip')
+    start = len(group['time_ms'])
+    for name, values in treadmill.history.items():
+        dataset = group[name]
+        dataset.resize((end,))
+        dataset[start:end] = values[start:end]
+    group.file.flush()
+
+
+def save_treadmill_recordings(treadmill, version):
+    if rank != 0:
+        return
+    stem = os.path.join(file_name, f'treadmill_v{version}')
+    with hdf5.File(stem + '.hdf5', 'w') as output:
+        _treadmill_recording_attrs(output, treadmill)
+        for name, values in treadmill.history.items():
+            output.create_dataset(name, data=np.asarray(values), compression='gzip')
+    plot_treadmill_history(treadmill.history, stem + '.png')
+
+
+def plot_treadmill_history(history, path, title='Supported hindlimbs · force-driven treadmill'):
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    receptor_current = 'L_CUT_current_nA' in history
+    has_feedback = 'L_CUT_rate_Hz' in history or receptor_current
+    has_pelvis = 'pelvis_vertical_displacement_mm' in history
+    rows = 4 + has_feedback + has_pelvis
+    figure = Figure(figsize=(12, 2.2 * rows), constrained_layout=True)
+    FigureCanvasAgg(figure)
+    axes = figure.subplots(rows, 2, sharex=True)
+    t = np.asarray(history['time_ms']) / 1000
+    for row in range(4 + has_feedback):
+        axes[row, 1].sharey(axes[row, 0])
+    for col, (side, label) in enumerate((('L', 'Left'), ('R', 'Right'))):
+        for row, joint in enumerate(('hip', 'knee', 'ankle')):
+            ax = axes[row, col]
+            ax.plot(t, np.degrees(history[f'{side}_{joint}_angle_rad']), color='black', lw=1.2)
+            ax.set_title(f'{label} {joint}', loc='left')
+            ax.set_ylabel('Angle (deg)')
+            force_ax = ax.twinx()
+            for phase, color in (('E', 'tab:blue'), ('F', 'tab:orange')):
+                force_ax.plot(t, history[f'{side}_{joint}_{phase}_force_N'], color=color, label=phase)
+            force_ax.set_ylabel('Tension (N)')
+            force_ax.legend(loc='upper left', fontsize=8)
+            ax.grid(alpha=.18)
+        axes[3, col].plot(t, history[f'{side}_contact_N'], color='tab:green')
+        axes[3, col].set_ylabel('Belt contact (N)')
+        axes[3, col].grid(alpha=.18)
+        if has_feedback:
+            sens = [('CUT', 'CUT', 'tab:green'), ('Ib_E', 'Ib E', 'tab:blue'), ('Ib_F', 'Ib F', 'tab:orange')]
+            suffix = 'current_nA' if receptor_current else 'rate_Hz'
+            if receptor_current:
+                sens += [('Ia_E', 'Ia E', 'tab:purple'), ('Ia_F', 'Ia F', 'tab:red')]
+                if f'{side}_Ia_hip_F_current_nA' in history:
+                    sens.append(('Ia_hip_F', 'Hip flexor Ia', 'black'))
+            for name, label, color in sens:
+                axes[4, col].plot(t, history[f'{side}_{name}_{suffix}'], label=label, color=color)
+            axes[4, col].set_ylabel('Receptor current (nA)' if receptor_current else 'Input rate (Hz)')
+            axes[4, col].legend(loc='upper right', fontsize=8)
+            axes[4, col].grid(alpha=.18)
+        axes[-1, col].set_xlabel('Time (s)')
+    if has_pelvis:
+        for ax, key, label, unit in zip(axes[-1],
+                                        ('pelvis_vertical_displacement_mm', 'pelvis_support_N'),
+                                        ('Shared pelvis height change', 'Passive pelvis support'),
+                                        ('Displacement (mm)', 'Vertical force (N)')):
+            ax.plot(t, history[key], color='tab:purple')
+            ax.set_title(label, loc='left')
+            ax.set_ylabel(unit)
+            ax.grid(alpha=.18)
+    figure.suptitle(title)
+    figure.savefig(path, dpi=150)
+
+
+def save_joint_recordings(joints, version, archive=None):
+    """Save mechanics on its own exchange grid, with explicit units/parameters."""
+    if rank != 0:
+        return
+    for joint in joints:
+        if not joint.history:
+            continue
+        stem = os.path.join(file_name, f'joint_{joint.name}_v{version}')
+        with recording_output(stem + '.hdf5', archive, f'joint_mechanics/{joint.name}') as output:
+            output.attrs['parameters_si'] = json.dumps(asdict(joint.model.parameters))
+            output.attrs['force_aggregation'] = 'population mean of representative units'
+            output.attrs['exchange_ms'] = JOINT_EXCHANGE_MS
+            output.attrs['time_grid'] = 'mechanical exchange endpoints'
+            for name, values in joint.history.items():
+                output.create_dataset(name, data=np.asarray(values), compression='gzip')
+
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        figure = Figure(figsize=(10, 9), constrained_layout=True)
+        FigureCanvasAgg(figure)
+        axes = figure.subplots(4, 1, sharex=True)
+        history = joint.history
+        time_s = np.asarray(history['time_ms']) / 1000
+        axes[0].plot(time_s, np.degrees(history['angle_rad']))
+        axes[0].set_ylabel('Angle (deg)')
+        for side, color in (('E', 'tab:blue'), ('F', 'tab:orange')):
+            axes[1].plot(time_s, history[f'length_mt_{side}_mm'], color=color, label=side)
+            axes[2].plot(time_s, history[f'fiber_length_{side}_mm'], color=color, label=side)
+            axes[3].plot(time_s, history[f'force_{side}_N'], color=color, label=side)
+        for axis, label in zip(axes[1:], ('Path length (mm)', 'Fibre length (mm)', 'Tension (N)')):
+            axis.set_ylabel(label)
+            axis.legend(loc='upper right')
+        for axis in axes:
+            axis.grid(alpha=0.25)
+        axes[-1].set_xlabel('Time (s)')
+        figure.suptitle(f'{joint.name}: separate extensor E and flexor F')
+        figure.savefig(stem + '.png', dpi=150)
+        logging.info('Joint recordings saved: %s', stem)
+
+
+def normalize_overview_name(raw_name):
+    if not raw_name:
+        return None
+    name = str(raw_name)
+    lower = name.lower()
+    if name.startswith("RG") and name.endswith("_F"):
+        return "RG_F"
+    if name.startswith("RG") and name.endswith("_E"):
+        return "RG_E"
+    if lower.startswith("inf"):
+        return "InF"
+    if lower.startswith("ine"):
+        return "InE"
+    if lower.startswith("v2a"):
+        return "V2a"
+    if lower.startswith("v0v"):
+        return "V0v"
+    if lower.startswith("v0d"):
+        return "V0d"
+    if lower.startswith("v3f"):
+        return "V3f"
+    return None
+
+
+def _average_trace_list(trace_list):
+    if not trace_list:
+        return np.empty(0, dtype=np.float32)
+    min_len = min(np.asarray(t).size for t in trace_list if np.asarray(t).size > 0)
+    if min_len <= 0:
+        return np.empty(0, dtype=np.float32)
+    acc = np.zeros(min_len, dtype=np.float32)
+    used = 0
+    for trace in trace_list:
+        arr = np.asarray(trace, dtype=np.float32)
+        if arr.size < min_len:
+            continue
+        acc += arr[:min_len]
+        used += 1
+    if used == 0:
+        return np.empty(0, dtype=np.float32)
+    return acc / used
+
+
+def build_overview_series(left_named_traces, right_named_traces):
+    def collect(entries):
+        buckets = {key: [] for key in OVERVIEW_ORDER}
+        for raw_name, trace in entries:
+            key = normalize_overview_name(raw_name)
+            if key is None:
+                continue
+            arr = np.asarray(trace, dtype=np.float32)
+            if arr.size == 0:
+                continue
+            buckets[key].append(arr)
+        ordered = []
+        for key in OVERVIEW_ORDER:
+            avg = _average_trace_list(buckets[key])
+            if avg.size:
+                ordered.append((key, avg))
+        return ordered
+
+    left_ordered = collect(left_named_traces)
+    right_ordered = collect(right_named_traces)
+
+    series = []
+    for name, arr in left_ordered:
+        series.append((f"{name} left", arr))
+    left_count = len(series)
+    for name, arr in right_ordered:
+        series.append((f"{name} right", arr))
+    return series, left_count
+
+
+def gather_population_average(pool, v_vec):
+    global rank
+    pc.barrier()
+
+    n_local = len(v_vec)
+    if n_local > 0:
+        outavg = np.asarray(v_vec[0], dtype=np.float32).copy()
+        for j in range(1, n_local):
+            outavg += np.asarray(v_vec[j], dtype=np.float32)
+    else:
+        outavg = np.empty(0, dtype=np.float32)
+
+    vec = h.Vector()
+    vec.from_python(outavg)
+
+    pc.barrier()
+    result = pc.py_gather((vec, n_local), 0)
+
+    if rank != 0:
+        return None
+
+    if not result:
+        return np.empty(0, dtype=np.float32)
+
+    arrays = []
+    total_cells = 0
+    for values, count in result:
+        arr = np.asarray(values, dtype=np.float32)
+        if arr.size > 0 and count > 0:
+            arrays.append(arr)
+            total_cells += count
+
+    if not arrays:
+        return np.empty(0, dtype=np.float32)
+
+    min_len = min(arr.size for arr in arrays)
+    if min_len <= 0:
+        return np.empty(0, dtype=np.float32)
+
+    out = np.zeros(min_len, dtype=np.float32)
+    for arr in arrays:
+        out += arr[:min_len]
+    out /= total_cells
+    return out
+
+
+def draw_overview_plot(t_values, labeled_traces, output_path, title="CPG overview", separator_after=0):
+    global rank
+    if rank != 0:
+        return
+    if not labeled_traces:
+        return
+
+    import matplotlib
+    if not os.environ.get("DISPLAY", "").strip():
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    t_values = np.asarray(t_values, dtype=np.float32)
+    fig_height = max(6, 0.45 * len(labeled_traces))
+    fig, ax = plt.subplots(figsize=(14, fig_height))
+
+    y_positions = []
+    y_labels = []
+    color_cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", ["C0"])
+
+    for idx, (label, trace) in enumerate(labeled_traces):
+        arr = np.asarray(trace, dtype=np.float32)
+        if arr.size == 0:
+            continue
+        n = min(arr.size, t_values.size)
+        if n == 0:
+            continue
+        arr = arr[:n]
+        t_local = t_values[:n]
+
+        span = float(np.max(arr) - np.min(arr))
+        if span < 1e-9:
+            norm = np.zeros_like(arr)
+        else:
+            norm = (arr - np.median(arr)) / span
+
+        row = len(labeled_traces) - idx
+        y = row + 0.8 * norm
+        color = color_cycle[idx % len(color_cycle)]
+        ax.plot(t_local, y, lw=1.0, color=color)
+        y_positions.append(row)
+        y_labels.append(label)
+
+    ax.set_yticks(y_positions)
+    ax.set_yticklabels(y_labels)
+    if separator_after > 0 and separator_after < len(labeled_traces):
+        y_sep = len(labeled_traces) - separator_after + 0.5
+        ax.axhline(y=y_sep, color="black", lw=0.8, alpha=0.6)
+    ax.set_xlabel("t (ms)")
+    ax.set_title(title)
+    ax.grid(axis="x", alpha=0.3)
+    if t_values.size:
+        ax.set_xlim(float(t_values[0]), float(t_values[-1]))
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=140)
+    plt.close(fig)
+
 
 def spike_record(pool, extra=False, location='soma', max_units = None, seed = 0):
     ''' Records spikes from gids
@@ -15,29 +394,34 @@ def spike_record(pool, extra=False, location='soma', max_units = None, seed = 0)
     '''
 
     pool = list(pool)
+    pool = [gid for gid in pool if pc.gid_exists(gid)]
+
     if max_units is not None and len(pool) > max_units:
         rng = np.random.default_rng(seed)
         pool = rng.choice(pool, size=max_units, replace=False).tolist()
 
-    v_vec = []
+    n = len(pool)
+    n_pts = int(time_sim / 0.025 + 200)
+    v_vec = [None] * n
+    _gid2cell = pc.gid2cell
+    _Vector = h.Vector
 
-    for i in pool:
-        cell = pc.gid2cell(i)
-        vec = h.Vector(np.zeros(int(time_sim / 0.025 + 1), dtype=np.float32))
-        if extra:
-            vec.record(cell.soma(0.5)._ref_vext[0])
-        else:
-            if location == 'axon':
-                # Изменение на запись из первого узла аксона (здесь будут нормальные спайки)
-                vec.record(cell.node[0](1.0)._ref_v)
-            elif location == 'muscle':
-                vec.record(cell.muscle_unit(0.5)._ref_v)
-            elif location == 'am':
-                vec.record(cell.muscle_unit(0.5)._ref_AM_CaSP)
-            else:
-                # Запись из сомы (как было раньше)
-                vec.record(cell.soma(0.5)._ref_v)
-        v_vec.append(vec)
+    if extra:
+        get_ref = lambda c: c.soma(0.5)._ref_vext[0]
+    elif location == 'axon':
+        get_ref = lambda c: c.node[0](1.0)._ref_v
+    elif location == 'muscle':
+        get_ref = lambda c: c.muscle_unit(0.5)._ref_v
+    elif location == 'am':
+        get_ref = lambda c: c.muscle_unit(0.5)._ref_AM_CaSP
+    else:
+        get_ref = lambda c: c.soma(0.5)._ref_v
+
+    for idx in range(n):
+        cell = _gid2cell(pool[idx])
+        vec = _Vector(n_pts)
+        vec.record(get_ref(cell))
+        v_vec[idx] = vec
     return v_vec
 
 
@@ -52,6 +436,8 @@ def force_record(pool):
     '''
     v_vec = []
     for i in pool:
+        if not pc.gid_exists(i):
+            continue
         cell = pc.gid2cell(i)
         vec = h.Vector(np.zeros(int(time_sim / 0.025 + 1), dtype=np.float32))
         vec.record(cell.muscle_unit(0.5)._ref_F_fHill)
@@ -61,12 +447,12 @@ def force_record(pool):
 
 def velocity_record(gids, attr='_ref_vel'):
     """
-    Records velocity-related variable (vel or v0) from IaGenerator instances
+    Records velocity-related variable (vel or v0) from IbGenerator instances
 
     Parameters
     ----------
     gids : list of int
-        gids of IaGenerator processes
+        gids of IbGenerator processes
     attr : str
         which attribute to record ('_ref_vel' or '_ref_v0')
 
@@ -77,6 +463,8 @@ def velocity_record(gids, attr='_ref_vel'):
     """
     vecs = []
     for gid in gids:
+        if not pc.gid_exists(gid):
+            continue
         cell = pc.gid2cell(gid)
         vec = h.Vector(np.zeros(int(time_sim / 0.025 + 1), dtype=np.float32))
         vec.record(getattr(cell, attr))
@@ -84,7 +472,7 @@ def velocity_record(gids, attr='_ref_vel'):
     return vecs
 
 
-def spikeout(pool, name, version, v_vec, leg):
+def spikeout(pool, name, version, v_vec, leg, archive=None):
     ''' Reports simulation results
       Parameters
       ----------
@@ -99,51 +487,35 @@ def spikeout(pool, name, version, v_vec, leg):
     '''
     global rank
     pc.barrier()
-    vec = h.Vector()
 
-    # Создаем директорию для индивидуальных записей, если её нет
-    if rank == 0:
-        individual_dir = f'./{file_name}/{name}_individual'
-        if not os.path.exists(individual_dir):
-            os.makedirs(individual_dir)
-
-    for i in range(nhost):
-        if i == rank:
-            # Подготовка средних значений (как в оригинале)
-            outavg = []
-            for j in range(len(pool)):
-                outavg.append(list(v_vec[j]))
-
-                # Сохранение индивидуальных значений для каждого нейрона
-                #if rank == 0:  # Сохраняем только на узле 0 для простоты
-                #    individual_file = f'{individual_dir}/neuron_{pool[j]}_sp_{speed}_CVs_{CV_number}_bs_{bs_fr}_{leg}.hdf5'
-                #    with hdf5.File(individual_file, 'w') as indiv_file:
-                #        neuron_data = list(v_vec[j])
-                #        for step in range(step_number):
-                #            sl = slice((int(1000 / bs_fr) * 40 + step * one_step_time * 40),
-                #                       (int(1000 / bs_fr) * 40 + (step + 1) * one_step_time * 40))
-                #            indiv_file.create_dataset(f'#0_step_{step}', data=np.array(neuron_data)[sl],
-                #                                      compression="gzip")
-
-            # Продолжение обработки средних значений
-            outavg = np.mean(np.array(outavg), axis=0, dtype=np.float32)
-            vec = vec.from_python(outavg)
-        pc.barrier()
-
-    pc.barrier()
-    result = pc.py_gather(vec, 0)
-
-    # Сохранение средних значений (как в оригинале)
+    out = gather_population_average(pool, v_vec)
     if rank == 0:
         logging.info("start recording " + name)
-        result = np.mean(np.array(result), axis=0, dtype=np.float32)
-        with hdf5.File(f'./{file_name}/{name}_sp_{speed}_CVs_{CV_number}_bs_{bs_fr}_{leg}.hdf5', 'w') as file:
-            for i in range(step_number*2):
-                sl = slice((int(1000 / bs_fr) * 40 + i * one_step_time * 40),
-                           (int(1000 / bs_fr) * 40 + (i + 1) * one_step_time * 40))
-                file.create_dataset('#0_step_{}'.format(i), data=np.array(result)[sl], compression="gzip")
+        if out.size == 0:
+            logging.warning(f"skip recording {name}: empty averaged trace")
+            return
+
+        bs_offset = int(1000 / bs_fr) * 40
+        step_width = one_step_time * 40
+        fname = f'./{file_name}/{name}_sp_{speed}_CVs_{CV_number}_bs_{bs_fr}_{leg}.hdf5'
+        with recording_output(fname, archive, f'signals/{Path(fname).stem}') as file:
+            if STEP_INPUTS != 'scheduled':
+                file.attrs['trace_layout'] = 'continuous'
+                file.attrs['start_ms'] = bs_offset * h.dt
+                file.attrs['dt_ms'] = h.dt
+                file.create_dataset('#0_step_0', data=out[bs_offset:], compression="gzip")
+                return
+            for i in range(step_number * 2):
+                start = bs_offset + i * step_width
+                end = start + step_width
+                if start >= out.size:
+                    logging.warning(f"{name}: step {i} start={start} exceeds recorded length {out.size}, stopping early")
+                    break
+                actual_end = min(end, out.size)
+                if actual_end < end:
+                    logging.warning(f"{name}: step {i} truncated at {actual_end} (expected {end}), recorded data too short")
+                file.create_dataset(f'#0_step_{i}', data=out[start:actual_end], compression="gzip")
         logging.info("done recording average")
-        logging.info("done recording individual neurons")
     else:
         logging.info(rank)
 
@@ -153,7 +525,20 @@ def setup_recorders(leg, recorder_list, group_attr, group_name):
     recorder_list.extend([spike_record(group[k_nrns], max_units=2, seed=123) for group in getattr(leg, group_attr)])
 
 
-def generator_spikeout(gen_vecs, name, version, leg):
+def cell_output_spike_record(pool):
+    """Record each local cell at the same axonal threshold used by the network."""
+    netcons, vectors = [], []
+    for gid in pool:
+        if pc.gid_exists(gid):
+            nc = pc.gid2cell(gid).connect2target(None)
+            times = h.Vector()
+            nc.record(times)
+            netcons.append(nc)
+            vectors.append((gid, times))
+    return netcons, vectors
+
+
+def generator_spikeout(gen_vecs, name, version, leg, archive=None):
     """
     Saves generator spike times
     Parameters
@@ -185,15 +570,16 @@ def generator_spikeout(gen_vecs, name, version, leg):
         logging.info(f"start recording generators {name}")
 
         # gathered = [rank0_data, rank1_data, ...]
-        for rank_data in gathered:
+        for source_rank, rank_data in enumerate(gathered):
             if rank_data is None:
                 continue
             for gid, spikes in rank_data:
                 fname = (
-                    f'{gen_dir}/gen_{gid}_rank{rank}_'
+                    f'{gen_dir}/gen_{gid}_rank{source_rank}_'
                     f'sp_{speed}_CVs_{CV_number}_bs_{bs_fr}_{leg}_v{version}.hdf5'
                 )
-                with hdf5.File(fname, 'w') as f:
+                destination = f'spikes/{name}_generators/{Path(fname).stem}'
+                with recording_output(fname, archive, destination) as f:
                     f.create_dataset(
                         'spike_times',
                         data=np.array(spikes, dtype=np.float32),
