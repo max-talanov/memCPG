@@ -10,9 +10,12 @@ import numpy as np
 SIDES = ('L', 'R')
 JOINTS = ('hip', 'knee', 'ankle')
 GROUPS = ('ankle_E', 'ankle_F', 'hip_E', 'hip_F', 'knee_E', 'knee_F')
-PATH_ARMS_M = {'hip_E': -.004, 'hip_F': .004, 'knee_E': .003, 'knee_F': -.003}
-PEAK_FORCE_N = {'ankle_E': 8., 'ankle_F': 2.8, 'hip_E': 4., 'hip_F': 3.,
-                'knee_E': 4., 'knee_F': 3.}
+# Iliopsoas and biceps femoris parameters from Table 2 of
+# https://pmc.ncbi.nlm.nih.gov/articles/PMC6978804/ (length derivatives in m/rad).
+PATH_ARMS_M = {'hip_E': -.004, 'hip_F': .0045, 'knee_E': .003, 'knee_F': -.0125}
+KNEE_F_HIP_ARM_M = -.0025  # biceps femoris also extends the hip
+PEAK_FORCE_N = {'ankle_E': 8., 'ankle_F': 2.8, 'hip_E': 4., 'hip_F': 15.7,
+                'knee_E': 4., 'knee_F': 3.1}
 NEUTRAL_ANGLES = dict(zip(JOINTS, (-.25, .65, .65)))
 LEADING_ANGLE_OFFSETS = dict(zip(JOINTS, (-.08, .20, -.06)))
 REST_FIBRE_FRACTION = .6
@@ -80,21 +83,23 @@ def make_force_scene(xml, controlled_mass_kg, exchange_ms, belt_mps):
                 tendon = ET.SubElement(tendons, 'fixed', name=tendon_name)
                 ET.SubElement(tendon, 'joint', joint=f'{joint}_m_{side}',
                               coef=str(PATH_ARMS_M[group]))
+                if group == 'knee_F':
+                    ET.SubElement(tendon, 'joint', joint=f'hip_m_{side}', coef=str(KNEE_F_HIP_ARM_M))
             ET.SubElement(actuators, 'motor', name=f'tension_{group}_{side}',
                           tendon=tendon_name, gear='1')
     return ET.tostring(root, encoding='unicode')
 
 
 class TreadmillBody:
-    def __init__(self, path, exchange_ms, belt_mps, leading_side='none'):
+    def __init__(self, path, exchange_ms, belt_mps, leading_side='none', cut_fields=0):
         import mujoco
 
         self.mj = mujoco
         source = path.read_bytes()
         original = mujoco.MjModel.from_xml_string(source.decode())
         controlled_mass = self._controlled_mass(original)
-        self.model = model = mujoco.MjModel.from_xml_string(
-            make_force_scene(source, controlled_mass, exchange_ms, belt_mps))
+        scene = make_force_scene(source, controlled_mass, exchange_ms, belt_mps)
+        self.model = model = mujoco.MjModel.from_xml_string(scene)
         self.data = data = mujoco.MjData(model)
         self.pairs = [(side, group) for side in SIDES for group in GROUPS]
         self.names = [f'{side}_{group}' for side, group in self.pairs]
@@ -112,9 +117,29 @@ class TreadmillBody:
             for joint, joint_id in joints.items():
                 data.qpos[model.jnt_qposadr[joint_id]] = NEUTRAL_ANGLES[joint]
         mujoco.mj_forward(model, data)
-        low = min(self._paw_bottom(side) for side in SIDES)
-        model.geom_pos[self.belt_id, 2] = low + .0005
+        neutral_qpos = data.qpos.copy()
+        belt_pos = data.geom_xpos[self.belt_id].copy()
+        belt_pos[2] = min(self._paw_bottom(side) for side in SIDES) + .0005
+        root = ET.fromstring(scene)
+        root.find("worldbody/geom[@name='treadmill']").set('pos', ' '.join(map(str, belt_pos)))
+        self.model = model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding='unicode'))
+        self.data = data = mujoco.MjData(model)
+        data.qpos[:] = neutral_qpos
         mujoco.mj_forward(model, data)
+        self.cut_fields = cut_fields
+        self.cut_layout = {}
+        if cut_fields:
+            for side in SIDES:
+                geoms = np.array([model.geom(f'{part}_m_geom_{side}').id for part in ('foot', 'toe')])
+                lengths = 2 * model.geom_size[geoms, 1]
+                width = lengths.sum() / cut_fields
+                distances = (np.arange(cut_fields) + .5) * width
+                part = (distances >= lengths[0]).astype(int)
+                offsets = distances - part * lengths[0] - lengths[part] / 2
+                axes = data.geom_xmat[geoms].reshape(-1, 3, 3)[:, :, 2]
+                forward = data.xmat[model.geom_bodyid[geoms]].reshape(-1, 3, 3)[:, :, 0]
+                signs = np.sign(np.sum(axes * forward, axis=1))
+                self.cut_layout[side] = geoms[part], offsets * signs[part], width
         self.path_offset_m = np.array([
             0. if group.startswith('ankle') else .025 - data.ten_length[tendon]
             for (_, group), tendon in zip(self.pairs, self.tendon_ids)])
@@ -129,6 +154,7 @@ class TreadmillBody:
         self.metadata = {
             'source_xml_sha256': hashlib.sha256(source).hexdigest(), 'source_xml': str(path),
             'engine_version': mujoco.__version__, 'belt_mps': belt_mps, 'exchange_ms': exchange_ms,
+            'belt_height_m': float(data.geom_xpos[self.belt_id, 2]),
             'pelvis': 'shared vertical slide with passive spring and damper',
             'hinge_damping_Nm_s_per_rad': HINGE_DAMPING, 'hinge_armature_kg_m2': 0.,
             'pelvis_support': {'unloaded_drop_mm': 1000 * PELVIS_UNLOADED_DROP_M,
@@ -141,6 +167,7 @@ class TreadmillBody:
                                           for joint, idx in joints.items()}
                                    for side, joints in self.joint_ids.items()},
             'proximal_dlength_dangle_m': PATH_ARMS_M, 'peak_force_N': PEAK_FORCE_N,
+            'knee_F_dlength_dhip_m_per_rad': KNEE_F_HIP_ARM_M,
             'reference_path_length_mm': neutral_paths.tolist(),
             'reference_fibre_length_mm': rest_fibres.tolist(),
             'initial_path_length_mm': self.lengths_mm().tolist(),
@@ -190,6 +217,7 @@ class TreadmillBody:
                 row[f'{side}_{joint}_angle_rad'] = data.qpos[model.jnt_qposadr[idx]]
                 row[f'{side}_{joint}_velocity_rad_s'] = data.qvel[model.jnt_dofadr[idx]]
         forces = {side: 0. for side in SIDES}
+        local_loads = {side: np.zeros(self.cut_fields) for side in self.cut_layout}
         wrench = np.zeros(6)
         for i in range(data.ncon):
             contact = data.contact[i]
@@ -199,9 +227,19 @@ class TreadmillBody:
                 if contact.geom1 in geoms or contact.geom2 in geoms:
                     self.mj.mj_contactForce(model, data, i, wrench)
                     forces[side] += wrench[0]
+                    if self.cut_fields:
+                        ids, offsets, width = self.cut_layout[side]
+                        axes = data.geom_xmat[ids].reshape(-1, 3, 3)[:, :, 2]
+                        centres = data.geom_xpos[ids] + offsets[:, None] * axes
+                        distance2 = np.sum((centres - contact.pos)**2, axis=1)
+                        weights = np.exp(-.5 * (distance2 - distance2.min()) / width**2)
+                        local_loads[side] += wrench[0] * weights / weights.sum()
         for side, force in forces.items():
             row[f'{side}_contact_N'] = force
-            row[f'{side}_paw_clearance_mm'] = 1000 * (self._paw_bottom(side) - model.geom_pos[self.belt_id, 2])
+            if self.cut_fields:
+                for layer, load in enumerate(local_loads[side], 1):
+                    row[f'{side}_CV{layer}_contact_N'] = float(load)
+            row[f'{side}_paw_clearance_mm'] = 1000 * (self._paw_bottom(side) - data.geom_xpos[self.belt_id, 2])
         for index, (name, length, (force, fibre, velocity)) in enumerate(zip(self.names, lengths, muscle_states)):
             row[f'{name}_path_length_mm'] = length
             row[f'{name}_fiber_length_mm'] = fibre
@@ -252,7 +290,8 @@ class TreadmillCoupling:
         belt_mps = float(os.environ.get('CPG_BELT_MPS', '.2'))
         if not math.isfinite(belt_mps) or belt_mps < 0:
             raise ValueError('CPG_BELT_MPS must be finite and non-negative')
-        self.body = TreadmillBody(source_path(), self.exchange_ms, belt_mps, TREADMILL_LEADING_SIDE)
+        self.body = TreadmillBody(source_path(), self.exchange_ms, belt_mps, TREADMILL_LEADING_SIDE,
+                                  cut_fields=getattr(self.feedback, 'cut_fields', 0))
         return self.body.metadata
 
     def _on_master(self, operation):

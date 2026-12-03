@@ -84,6 +84,8 @@ ASSIGNED {
 	AMtau
 	fiber_length
 	last_spk	(ms)
+	release_start (ms)
+	open_at_start
 	acm
 	activation
 }
@@ -138,16 +140,18 @@ FUNCTION phi (x) {
 	else {phi = phi3*x + phi4}
 }
 
-PROCEDURE CaR (CaSR (M), t (ms)) { LOCAL tempR, t_minus_last  ::Ca_Release::
-	if (R_On == 1) {
-    if (last_spk > -1e9){
-      t_minus_last = t - last_spk
-      tempR = CaSR*Rmax*(1-exp(-t_minus_last/t1))*exp(-t_minus_last/t2)
-    } else { tempR = 0 }
-	if (t < last_spk) { tempR = 0 }
-	R = tempR
+FUNCTION release_fraction(elapsed (ms)) {
+	release_fraction = (1 - (1-open_at_start)*exp(-elapsed/t1))*exp(-elapsed/t2)
+}
+
+PROCEDURE CaR (CaSR (M), t (ms)) {
+	if (R_On == 1 && t >= last_spk && last_spk > release_start) {
+		: Recruit the remaining channels without closing those still open.
+		if (release_start >= 0) { open_at_start = release_fraction(last_spk-release_start) }
+		release_start = last_spk
 	}
-	else {R = 0}
+	R = 0
+	if (release_start >= 0) { R = CaSR*Rmax*release_fraction(t-release_start) }
 }
 
 PROCEDURE rate (length_coordinate, CaT (M), AM (M), t(ms)) { LOCAL x
@@ -171,6 +175,8 @@ INITIAL {
 	AM = 0				:[M]
 	set_activation()
 	last_spk = -1e9
+	release_start = -1e9
+	open_at_start = 0
 	spk_index = 0
 	R_On = 0
 	Spike_On = 0

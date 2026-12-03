@@ -96,14 +96,40 @@ def append_treadmill_history(group, treadmill):
     group.file.flush()
 
 
-def save_treadmill_recordings(treadmill, version):
+def completed_paw_swings(history, side):
+    time = np.asarray(history['time_ms'])
+    height = np.asarray(history[f'{side}_paw_clearance_mm'])
+    unloaded = np.asarray(history[f'{side}_contact_N']) <= 0.001
+    bounds = np.flatnonzero(np.diff(np.r_[False, unloaded, False]))
+    swings = []
+    for start, stop in zip(bounds[::2], bounds[1::2]):
+        if start == 0 or stop == len(time):
+            continue
+        above = height[start:stop] >= 1.0
+        edges = np.flatnonzero(np.diff(np.r_[False, above, False])) + start
+        if any(time[j-1] - time[i] >= 30.0 for i, j in zip(edges[::2], edges[1::2])):
+            swings.append({'side': side, 'liftoff_ms': float(time[start]),
+                           'landing_ms': float(time[stop]), 'peak_mm': float(height[start:stop].max())})
+    return swings
+
+
+def save_treadmill_recordings(treadmill, version, archive=None):
     if rank != 0:
         return
     stem = os.path.join(file_name, f'treadmill_v{version}')
+    swings = sorted((event for side in ('L', 'R') for event in completed_paw_swings(treadmill.history, side)),
+                    key=lambda event: event['liftoff_ms'])
+    swing_json = json.dumps(swings)
     with hdf5.File(stem + '.hdf5', 'w') as output:
         _treadmill_recording_attrs(output, treadmill)
+        output.attrs['completed_paw_swings_json'] = swing_json
         for name, values in treadmill.history.items():
             output.create_dataset(name, data=np.asarray(values), compression='gzip')
+    if archive is not None:
+        archive['mechanics'].attrs['completed_paw_swings_json'] = swing_json
+    order = ''.join(event['side'] for event in swings)
+    print(f'Completed paw swings (>=1 mm for >=30 ms): L={order.count("L")}, '
+          f'R={order.count("R")}, order={order or "none"}')
     plot_treadmill_history(treadmill.history, stem + '.png')
 
 

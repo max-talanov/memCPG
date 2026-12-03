@@ -290,7 +290,7 @@ if __name__ == '__main__':
             print(f"   💾 Saving results...")
             save_joint_recordings(joints, i, archive=version_archive)
             if treadmill is not None:
-                save_treadmill_recordings(treadmill, i)
+                save_treadmill_recordings(treadmill, i, archive=version_archive)
 
             left_raw = []
             right_raw = []

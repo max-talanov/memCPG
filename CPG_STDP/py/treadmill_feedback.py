@@ -105,6 +105,7 @@ class TreadmillFeedback:
 
 
 class TreadmillReceptors:
+    cut_fields = CV_number
     CUT_MAX_NA = 1.5
     IB_MAX_NA = 1.5
     IA_NA_PER_HZ = .012
@@ -117,11 +118,20 @@ class TreadmillReceptors:
     def __init__(self, legs):
         self.clamps = {}
         for side, leg in zip(SIDES, legs):
-            for name in ('CV', 'Ia_aff_E', 'Ia_aff_F', 'Ib_aff_E', 'Ib_aff_F', 'Ia_hip_F'):
-                channel = 'CUT' if name == 'CV' else name.replace('_aff', '')
+            for layer in range(self.cut_fields):
+                self.clamps[f'{side}_CV{layer+1}_current_nA'] = [
+                    self._clamp(gid) for gid in leg.dict_CV_pool[layer] if pc.gid_exists(gid)]
+            for name in ('Ia_aff_E', 'Ia_aff_F', 'Ib_aff_E', 'Ib_aff_F', 'Ia_hip_F'):
+                channel = name.replace('_aff', '')
                 self.clamps[f'{side}_{channel}_current_nA'] = [
                     self._clamp(gid) for gid in getattr(leg, name) if pc.gid_exists(gid)]
         self.metadata = {'model': 'membrane_currents', 'artificial_spike_sources': False,
+                         'cut_fields': 'overlapping plantar fields ordered heel to toe; width = centre spacing',
+                         'cut_field_gids': {side: [list(leg.dict_CV_pool[n]) for n in range(self.cut_fields)]
+                                            for side, leg in zip(SIDES, legs)},
+                         'cut_field_threshold_N': CUT_THRESHOLD_N / self.cut_fields,
+                         'cut_field_full_scale_N': CUT_FULL_SCALE_N / self.cut_fields,
+                         'cut_current_summary': 'mean applied field current',
                          'cut_max_nA': self.CUT_MAX_NA, 'ib_max_nA': self.IB_MAX_NA,
                          'cut_threshold_N': CUT_THRESHOLD_N, 'cut_full_scale_N': CUT_FULL_SCALE_N,
                          'ib_threshold_fraction': IB_THRESHOLD_FRACTION,
@@ -141,8 +151,14 @@ class TreadmillReceptors:
     def update(self, row, _start_ms, _end_ms):
         currents = {}
         for side in SIDES:
-            currents[f'{side}_CUT_current_nA'] = (1 - BWS) * load_rate(
-                row[f'{side}_contact_N'], CUT_THRESHOLD_N, CUT_FULL_SCALE_N, self.CUT_MAX_NA)
+            total_current = 0.
+            for n in range(1, self.cut_fields + 1):
+                current = (1 - BWS) * load_rate(row[f'{side}_CV{n}_contact_N'],
+                                               CUT_THRESHOLD_N / self.cut_fields,
+                                               CUT_FULL_SCALE_N / self.cut_fields, self.CUT_MAX_NA)
+                currents[f'{side}_CV{n}_current_nA'] = current
+                total_current += current
+            row[f'{side}_CUT_current_nA'] = total_current / self.cut_fields
             for phase in PHASE_GROUPS:
                 currents[f'{side}_Ib_{phase}_current_nA'] = load_rate(
                     relative_tension(row, side, phase), IB_THRESHOLD_FRACTION, IB_FULL_SCALE_FRACTION, self.IB_MAX_NA)
