@@ -293,6 +293,7 @@ class LEG:
 
     def add_proximal_muscles(self):
         self.treadmill_muscles = {'ankle_E': self.muscle_E, 'ankle_F': self.muscle_F}
+        self.treadmill_patterns = {}
         for joint in ('hip', 'knee'):
             for phase, rg, antagonist in (('E', self.RG_E, self.InF), ('F', self.RG_F, self.InE)):
                 group = f'{joint}_{phase}'
@@ -300,13 +301,34 @@ class LEG:
                 motors = addpool(self, self.nMn, f'mns_{group}', 'moto')
                 muscles = addpool(self, self.nMn, f'muscle_{group}', 'muscle')
                 self.treadmill_muscles[group] = muscles
+                self.treadmill_patterns[group] = pattern
                 connectcells(self, rg, pattern, 0.01, 1, pre_name=f'RG_{phase}', post_name=f'PF_{group}')
                 connectcells(self, antagonist, pattern, 0.01, 1, inhtype=True,
                              pre_name=f'In_antagonist_{phase}', post_name=f'PF_{group}')
+                if NEURAL_FEEDBACK and group == 'knee_E':
+                    self._inhibit_knee_extensor_pattern(pattern)
                 connectcells(self, pattern, motors, 2.75, 3,
                              pre_name=f'PF_{group}', post_name=f'mns_{group}')
                 connectcells(self, motors, muscles, 10, 2, N=45, sect='muscle',
                              pre_name=f'mns_{group}', post_name=f'muscle_{group}')
+
+    def _inhibit_knee_extensor_pattern(self, pattern):
+        # Divide the conductance across InF cells, so the strength of the
+        # projection does not depend on the size of the interneuron pool.
+        weight = KNEE_EXTENSOR_INHIBITION_US / len(self.InF)
+        for gid in pattern:
+            if not pc.gid_exists(gid):
+                continue
+            synapse = h.Exp2Syn(pc.gid2cell(gid).soma(.5))
+            synapse.e = KNEE_EXTENSOR_INHIBITION_REVERSAL_MV
+            synapse.tau1 = KNEE_EXTENSOR_INHIBITION_RISE_MS
+            synapse.tau2 = KNEE_EXTENSOR_INHIBITION_DECAY_MS
+            self.stims.append(synapse)
+            for source in self.InF:
+                connection = pc.gid_connect(source, synapse)
+                connection.weight[0] = weight
+                connection.delay = KNEE_EXTENSOR_INHIBITION_DELAY_MS
+                self.netcons.append(connection)
 
     def add_neural_locomotor_inputs(self):
         self.Ia_hip_F = addpool(self, self.nAff, 'Ia_hip_F', 'aff')

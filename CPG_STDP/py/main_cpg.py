@@ -212,7 +212,11 @@ if __name__ == '__main__':
                 if treadmill is not None:
                     pools += (('CV', leg.CV), ('Ib_aff_E', leg.Ib_aff_E), ('Ib_aff_F', leg.Ib_aff_F))
                 if NEURAL_FEEDBACK:
-                    pools += (('Ia_hip_F', leg.Ia_hip_F),)
+                    pools += (('Ia_hip_F', leg.Ia_hip_F), ('InE', leg.InE), ('InF', leg.InF),
+                              ('In1', leg.In1), ('V0d', leg.V0d), ('V0v', leg.V0v),
+                              ('V2a', leg.V2a))
+                    pools += tuple((f'PF_{group}', gids) for group, gids in leg.treadmill_patterns.items())
+                    pools += tuple((name, gids) for gids, name in leg.motogroups)
                 for pool_name, gids in pools:
                     netcons, vectors = cell_output_spike_record(gids)
                     leg.netcons.extend(netcons)

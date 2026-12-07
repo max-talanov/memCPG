@@ -64,9 +64,18 @@ def save_run_metadata(legs=(), treadmill=None, archive=None):
                                        'flexor_tonic_nA': NEURAL_TONIC_NA * FLEXOR_TONIC_RATIO,
                                        'flexor_nap_S_per_cm2': FLEXOR_NAP_GBAR,
                                        'hip_ia_rg_weight': HIP_IA_RG_WEIGHT,
-                                       'hip_ia_InF_weight': HIP_IA_RG_WEIGHT, 'hip_ia_scale': HIP_IA_SCALE}
+                                       'hip_ia_InF_weight': HIP_IA_RG_WEIGHT, 'hip_ia_scale': HIP_IA_SCALE,
+                                       'motor_pattern': 'direct ankle; proximal PF with fast synapses'}
     if treadmill is not None:
         metadata['treadmill'] = treadmill.metadata
+        if NEURAL_FEEDBACK:
+            metadata['neural_feedback']['InF_to_PF_knee_E'] = {
+                'total_uS': KNEE_EXTENSOR_INHIBITION_US,
+                'rise_ms': KNEE_EXTENSOR_INHIBITION_RISE_MS,
+                'decay_ms': KNEE_EXTENSOR_INHIBITION_DECAY_MS,
+                'delay_ms': KNEE_EXTENSOR_INHIBITION_DELAY_MS,
+                'reversal_mV': KNEE_EXTENSOR_INHIBITION_REVERSAL_MV,
+            }
     config = json.dumps(metadata, indent=2, sort_keys=True)
     Path(file_name, 'run_config.json').write_text(config, encoding='utf-8')
     if archive is not None:
@@ -79,6 +88,8 @@ def _treadmill_recording_attrs(group, treadmill):
     group.attrs['sampling'] = ('Muscle tension used for the physics step; angles and paths at its end. '
                                'Sensory commands are held over the next exchange interval.')
     group.attrs['passive_fiber_force'] = 'Hill fibre component; not a separate force applied to MuJoCo.'
+    group.attrs['joint_torques'] = ('Positive follows the MuJoCo hinge axis. Constraint torque includes '
+                                  'contact, joint limits and friction; muscle torque is from tendon actuators.')
 
 
 def append_treadmill_history(group, treadmill):
@@ -100,6 +111,8 @@ def completed_paw_swings(history, side):
     time = np.asarray(history['time_ms'])
     height = np.asarray(history[f'{side}_paw_clearance_mm'])
     unloaded = np.asarray(history[f'{side}_contact_N']) <= 0.001
+    other_side = 'R' if side == 'L' else 'L'
+    other_in_contact = np.asarray(history[f'{other_side}_contact_N']) > 0.001
     bounds = np.flatnonzero(np.diff(np.r_[False, unloaded, False]))
     swings = []
     for start, stop in zip(bounds[::2], bounds[1::2]):
@@ -108,8 +121,11 @@ def completed_paw_swings(history, side):
         above = height[start:stop] >= 1.0
         edges = np.flatnonzero(np.diff(np.r_[False, above, False])) + start
         if any(time[j-1] - time[i] >= 30.0 for i, j in zip(edges[::2], edges[1::2])):
+            intervals = np.diff(time[start:stop+1])
+            support_fraction = intervals[other_in_contact[start:stop]].sum() / intervals.sum()
             swings.append({'side': side, 'liftoff_ms': float(time[start]),
-                           'landing_ms': float(time[stop]), 'peak_mm': float(height[start:stop].max())})
+                           'landing_ms': float(time[stop]), 'peak_mm': float(height[start:stop].max()),
+                           'opposite_contact_fraction': float(support_fraction)})
     return swings
 
 
@@ -130,6 +146,9 @@ def save_treadmill_recordings(treadmill, version, archive=None):
     order = ''.join(event['side'] for event in swings)
     print(f'Completed paw swings (>=1 mm for >=30 ms): L={order.count("L")}, '
           f'R={order.count("R")}, order={order or "none"}')
+    supported = ''.join(event['side'] for event in swings if event['opposite_contact_fraction'] >= .5)
+    print(f'Swings with opposite paw in contact for >=50%: L={supported.count("L")}, '
+          f'R={supported.count("R")}, order={supported or "none"}')
     plot_treadmill_history(treadmill.history, stem + '.png')
 
 
@@ -159,9 +178,13 @@ def plot_treadmill_history(history, path, title='Supported hindlimbs · force-dr
             force_ax.set_ylabel('Tension (N)')
             force_ax.legend(loc='upper left', fontsize=8)
             ax.grid(alpha=.18)
-        axes[3, col].plot(t, history[f'{side}_contact_N'], color='tab:green')
-        axes[3, col].set_ylabel('Belt contact (N)')
-        axes[3, col].grid(alpha=.18)
+        contact_ax = axes[3, col]
+        contact_ax.plot(t, history[f'{side}_contact_N'], color='tab:green', label='Whole paw')
+        if f'{side}_toe_contact_N' in history:
+            contact_ax.plot(t, history[f'{side}_toe_contact_N'], color='tab:brown', label='Toe')
+            contact_ax.legend(loc='upper right', fontsize=8)
+        contact_ax.set_ylabel('Belt contact (N)')
+        contact_ax.grid(alpha=.18)
         if has_feedback:
             sens = [('CUT', 'CUT', 'tab:green'), ('Ib_E', 'Ib E', 'tab:blue'), ('Ib_F', 'Ib F', 'tab:orange')]
             suffix = 'current_nA' if receptor_current else 'rate_Hz'
