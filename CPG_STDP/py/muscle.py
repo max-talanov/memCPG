@@ -163,6 +163,9 @@ class muscle(object):
     def passive_fibre_force(self):
         return self.muscle_unit(0.5).Fpassive_fHill
 
+    def fibre_activation(self):
+        return self.muscle_unit(0.5).A_fHill
+
     def connect2target(self, target):
         '''
         NEURON staff

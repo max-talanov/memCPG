@@ -1,7 +1,7 @@
+import math
 import random
 
-from constants import (BWS, CV_number, IA_BASE_RATE_HZ, IA_LENGTH_GAIN_HZ_PER_MM,
-                       IA_VELOCITY_GAIN_HZ_PER_MM_S, RANDOM_SEED, h, k, pc, rank, speed)
+from constants import BWS, CV_number, RANDOM_SEED, h, k, pc, rank, speed
 from treadmill_mechanics import GROUPS, PEAK_FORCE_N, SIDES
 from utils_cpg import genconnect, get_gid
 
@@ -105,28 +105,49 @@ class TreadmillFeedback:
 
 
 class TreadmillReceptors:
-    CUT_MAX_NA = 1.5
+    cut_fields = CV_number
+    # Sampled bioaffrat cells began sustained firing between 0.45 and 0.55 nA.
+    CUT_MAX_NA = .58
+    CUT_HALF_SATURATION_N = .015
+    CUT_FILTER_MS = 5.
     IB_MAX_NA = 1.5
-    IA_NA_PER_HZ = .012
+    IB_HALF_SATURATION_FRACTION = .25
+    IA_REST_NA = {'E': .50, 'F': .70}  # near-threshold E, tonic F at reference length
+    IA_LENGTH_NA_PER_FRACTION = .55
+    IA_VELOCITY_NA_PER_FIBRE_LENGTH_S = .05
     IA_MAX_NA = .95
     HIP_IA_REST_NA = .20
     HIP_IA_STRETCH_THRESHOLD = .02
-    HIP_IA_FULL_STRETCH = .40
+    HIP_IA_FULL_STRETCH = .25
     HIP_IA_VELOCITY_NA_PER_MM_S = .008
 
     def __init__(self, legs):
         self.clamps = {}
+        self.cut_load = {}
+        self.last_sample_ms = None
         for side, leg in zip(SIDES, legs):
-            for name in ('CV', 'Ia_aff_E', 'Ia_aff_F', 'Ib_aff_E', 'Ib_aff_F', 'Ia_hip_F'):
-                channel = 'CUT' if name == 'CV' else name.replace('_aff', '')
+            for layer in range(self.cut_fields):
+                self.clamps[f'{side}_CV{layer+1}_current_nA'] = [
+                    self._clamp(gid) for gid in leg.dict_CV_pool[layer] if pc.gid_exists(gid)]
+            for name in ('Ia_aff_E', 'Ia_aff_F', 'Ib_aff_E', 'Ib_aff_F', 'Ia_hip_F'):
+                channel = name.replace('_aff', '')
                 self.clamps[f'{side}_{channel}_current_nA'] = [
                     self._clamp(gid) for gid in getattr(leg, name) if pc.gid_exists(gid)]
         self.metadata = {'model': 'membrane_currents', 'artificial_spike_sources': False,
+                         'cut_fields': 'overlapping plantar fields ordered heel to toe; width = centre spacing',
+                         'cv_layer_gids': {side: [list(leg.dict_CV_pool[n]) for n in range(self.cut_fields)]
+                                            for side, leg in zip(SIDES, legs)},
+                         'cut_current_summary': 'whole-paw contact drives each CV network layer',
                          'cut_max_nA': self.CUT_MAX_NA, 'ib_max_nA': self.IB_MAX_NA,
-                         'cut_threshold_N': CUT_THRESHOLD_N, 'cut_full_scale_N': CUT_FULL_SCALE_N,
+                         'cut_threshold_N': CUT_THRESHOLD_N,
+                         'cut_half_saturation_above_threshold_N': self.CUT_HALF_SATURATION_N,
+                         'cut_filter_ms': self.CUT_FILTER_MS,
                          'ib_threshold_fraction': IB_THRESHOLD_FRACTION,
-                         'ib_full_scale_fraction': IB_FULL_SCALE_FRACTION,
-                         'ia_nA_per_Hz': self.IA_NA_PER_HZ, 'ia_max_nA': self.IA_MAX_NA,
+                         'ib_half_saturation_above_threshold_fraction': self.IB_HALF_SATURATION_FRACTION,
+                         'ib_input': 'homonymous ankle tendon tension divided by its peak force',
+                         'ia_rest_nA': self.IA_REST_NA, 'ia_max_nA': self.IA_MAX_NA,
+                         'ia_length_nA_per_fraction': self.IA_LENGTH_NA_PER_FRACTION,
+                         'ia_velocity_nA_per_fibre_length_per_s': self.IA_VELOCITY_NA_PER_FIBRE_LENGTH_S,
                          'hip_ia_rest_nA': self.HIP_IA_REST_NA,
                          'hip_ia_stretch_threshold_fraction': self.HIP_IA_STRETCH_THRESHOLD,
                          'hip_ia_full_stretch_fraction': self.HIP_IA_FULL_STRETCH,
@@ -138,20 +159,36 @@ class TreadmillReceptors:
         clamp.dur = 1e9
         return clamp
 
-    def update(self, row, _start_ms, _end_ms):
+    def update(self, row, start_ms, _end_ms):
         currents = {}
+        decay = (0. if self.last_sample_ms is None else
+                 math.exp(-(start_ms - self.last_sample_ms) / self.CUT_FILTER_MS))
+        self.last_sample_ms = start_ms
         for side in SIDES:
-            currents[f'{side}_CUT_current_nA'] = (1 - BWS) * load_rate(
-                row[f'{side}_contact_N'], CUT_THRESHOLD_N, CUT_FULL_SCALE_N, self.CUT_MAX_NA)
+            load = row[f'{side}_contact_N']
+            sensed = load + decay * (self.cut_load.get(side, load) - load)
+            self.cut_load[side] = sensed
+            row[f'{side}_CUT_filtered_load_N'] = sensed
+            load_above_threshold = max(0., sensed - CUT_THRESHOLD_N)
+            current = ((1 - BWS) * self.CUT_MAX_NA * load_above_threshold /
+                       (self.CUT_HALF_SATURATION_N + load_above_threshold))
+            for n in range(1, self.cut_fields + 1):
+                currents[f'{side}_CV{n}_current_nA'] = current
+            row[f'{side}_CUT_current_nA'] = current
             for phase in PHASE_GROUPS:
-                currents[f'{side}_Ib_{phase}_current_nA'] = load_rate(
-                    relative_tension(row, side, phase), IB_THRESHOLD_FRACTION, IB_FULL_SCALE_FRACTION, self.IB_MAX_NA)
                 group = f'{side}_ankle_{phase}'
-                stretch_mm = row[f'{group}_fiber_stretch_mm']
-                velocity = row[f'{group}_fiber_velocity_mm_s']
-                spindle_drive = (IA_BASE_RATE_HZ + IA_LENGTH_GAIN_HZ_PER_MM * stretch_mm
-                                 + IA_VELOCITY_GAIN_HZ_PER_MM_S * velocity)
-                currents[f'{side}_Ia_{phase}_current_nA'] = min(self.IA_MAX_NA, max(0., spindle_drive * self.IA_NA_PER_HZ))
+                tension = row[f'{group}_force_N'] / PEAK_FORCE_N[f'ankle_{phase}']
+                row[f'{side}_Ib_{phase}_normalized_tension'] = tension
+                load_above_threshold = max(0., tension - IB_THRESHOLD_FRACTION)
+                currents[f'{side}_Ib_{phase}_current_nA'] = (
+                    self.IB_MAX_NA * load_above_threshold /
+                    (self.IB_HALF_SATURATION_FRACTION + load_above_threshold))
+                stretch = row[f'{group}_fiber_stretch_fraction']
+                rest_mm = row[f'{group}_fiber_length_mm'] / (1 + stretch)
+                velocity = row[f'{group}_fiber_velocity_mm_s'] / rest_mm
+                drive = (self.IA_REST_NA[phase] + self.IA_LENGTH_NA_PER_FRACTION * stretch
+                         + self.IA_VELOCITY_NA_PER_FIBRE_LENGTH_S * velocity)
+                currents[f'{side}_Ia_{phase}_current_nA'] = min(self.IA_MAX_NA, max(0., drive))
             group = f'{side}_hip_F'
             stretch = row[f'{group}_fiber_stretch_fraction']
             velocity = row[f'{group}_fiber_velocity_mm_s']
