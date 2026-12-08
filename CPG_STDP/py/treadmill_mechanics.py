@@ -13,8 +13,7 @@ GROUPS = ('ankle_E', 'ankle_F', 'hip_E', 'hip_F', 'knee_E', 'knee_F')
 PATH_ARMS_M = {'hip_E': -.004, 'hip_F': .0045, 'knee_E': .003, 'knee_F': -.0125}
 ANKLE_PATH_ARMS_M = {'ankle_E': -.006, 'ankle_F': .0051}
 KNEE_F_HIP_ARM_M = -.0025  # biceps femoris also extends the hip
-# SO and TA force scales from Aoi et al., Table 2 (PMC6978804).
-PEAK_FORCE_N = {'ankle_E': 3.5, 'ankle_F': 4.1, 'hip_E': 4., 'hip_F': 15.7,
+PEAK_FORCE_N = {'ankle_E': 3.5, 'ankle_F': 5.6, 'hip_E': 4., 'hip_F': 15.7,
                 'knee_E': 4., 'knee_F': 3.1}
 # Representative path and optimal fibre lengths (mm). The longer fibres of
 # the proximal flexors accommodate the excursion from their moment arms.
@@ -51,7 +50,9 @@ def make_force_scene(xml, controlled_mass_kg, exchange_ms, belt_mps):
     ET.SubElement(rail, 'joint', name=PELVIS_JOINT, type='slide', axis='0 0 1',
                   stiffness=str(stiffness), damping=str(damping), armature='0')
     for side in SIDES:
-        world.remove(world.find(f"body[@name='pelvis_ref_{side}']"))
+        reference = world.find(f"body[@name='pelvis_ref_{side}']")
+        if reference is not None:
+            world.remove(reference)
         pelvis = world.find(f"body[@name='pelvis_m_{side}']")
         mount = np.array(pelvis.get('pos').split(), dtype=float)
         # Put the original pelvis mass on the rail and keep each hip at its mount offset.
@@ -162,6 +163,8 @@ class TreadmillBody:
             offset = ankle_reference_angles[side] - SOURCE_ANKLE_NEUTRAL_RAD
             limits = np.fromstring(ankle.get('range'), sep=' ') + offset
             ankle.set('range', ' '.join(map(str, limits)))
+            if ankle.get('springref') is not None:
+                ankle.set('springref', str(float(ankle.get('springref')) + offset))
         self.model = model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding='unicode'))
         self.data = data = mujoco.MjData(model)
         data.qpos[:] = standing_qpos
@@ -219,6 +222,10 @@ class TreadmillBody:
             'ankle_length_reference_angles_rad': ankle_reference_angles,
             'ankle_limits_rad': {side: model.jnt_range[joints['ankle']].tolist()
                                  for side, joints in self.joint_ids.items()},
+            'ankle_passive_spring': {
+                side: {'stiffness_Nm_per_rad': float(model.jnt_stiffness[joints['ankle']]),
+                       'reference_rad': float(model.qpos_spring[model.jnt_qposadr[joints['ankle']]])}
+                for side, joints in self.joint_ids.items()},
             'toe_limits_rad': TOE_RANGE_RAD,
             'reference_path_length_mm': reference_paths_mm.tolist(),
             'reference_fibre_length_mm': rest_fibres.tolist(),
