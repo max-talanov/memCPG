@@ -12,6 +12,7 @@ NEURON {
 
 	::module 2::
 	RANGE c1, c2, c3, c4, c5
+	RANGE am_rise_scale, am_fall_scale
 	RANGE AMinf, AMtau, SF_AM
 	RANGE acm, alpha, alpha1, alpha2, alpha3, beta, gamma
 
@@ -49,6 +50,8 @@ PARAMETER {
 	c3 = 61.206
 	c4 = -13.116
 	c5 = 5.095
+	am_rise_scale = 1      : multiplies AMtau while activation rises
+	am_fall_scale = 1      : multiplies AMtau while activation falls
 	alpha = 2
 	alpha1 = 4.77
 	alpha2 = 400
@@ -160,6 +163,11 @@ PROCEDURE rate (length_coordinate, CaT (M), AM (M), t(ms)) { LOCAL x
 	x = CaT/T0
 	AMinf = 0.5*(1+tanh((x-c1)/c2))
 	AMtau = c3/(cosh((x-c4)/(2*c5)))
+	if (AMinf >= AM) {
+		AMtau = AMtau * am_rise_scale
+	} else {
+		AMtau = AMtau * am_fall_scale
+	}
 }
 
 PROCEDURE set_activation() {

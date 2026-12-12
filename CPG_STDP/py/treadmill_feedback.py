@@ -110,6 +110,9 @@ class TreadmillReceptors:
     CUT_MAX_NA = .58
     CUT_HALF_SATURATION_N = .015
     CUT_FILTER_MS = 5.
+    FLEXOR_OWN_LOAD_RANGE_N = (.05, .30)
+    FLEXOR_OPPOSITE_SUPPORT_RANGE_N = (.06, .20)
+    FLEXOR_LOAD_MAX_NA = .28
     IB_MAX_NA = 1.5
     IB_HALF_SATURATION_FRACTION = .25
     IA_REST_NA = {'E': .50, 'F': .70}  # near-threshold E, tonic F at reference length
@@ -129,7 +132,7 @@ class TreadmillReceptors:
             for layer in range(self.cut_fields):
                 self.clamps[f'{side}_CV{layer+1}_current_nA'] = [
                     self._clamp(gid) for gid in leg.dict_CV_pool[layer] if pc.gid_exists(gid)]
-            for name in ('Ia_aff_E', 'Ia_aff_F', 'Ib_aff_E', 'Ib_aff_F', 'Ia_hip_F'):
+            for name in ('Ia_aff_E', 'Ia_aff_F', 'Ib_aff_E', 'Ib_aff_F', 'Ia_hip_F', 'In_load_F'):
                 channel = name.replace('_aff', '')
                 self.clamps[f'{side}_{channel}_current_nA'] = [
                     self._clamp(gid) for gid in getattr(leg, name) if pc.gid_exists(gid)]
@@ -137,11 +140,18 @@ class TreadmillReceptors:
                          'cut_fields': 'overlapping plantar fields ordered heel to toe; width = centre spacing',
                          'cv_layer_gids': {side: [list(leg.dict_CV_pool[n]) for n in range(self.cut_fields)]
                                             for side, leg in zip(SIDES, legs)},
-                         'cut_current_summary': 'whole-paw contact drives each CV network layer',
+                         'cut_current_summary': 'mean of CV currents; each CV gets its local filtered load',
                          'cut_max_nA': self.CUT_MAX_NA, 'ib_max_nA': self.IB_MAX_NA,
-                         'cut_threshold_N': CUT_THRESHOLD_N,
-                         'cut_half_saturation_above_threshold_N': self.CUT_HALF_SATURATION_N,
+                         'cut_threshold_N_per_field': CUT_THRESHOLD_N / self.cut_fields,
+                         'cut_half_saturation_above_threshold_N_per_field':
+                             self.CUT_HALF_SATURATION_N / self.cut_fields,
                          'cut_filter_ms': self.CUT_FILTER_MS,
+                         'flexor_load_inhibition': {
+                             'interneurons': 'In_load_F', 'targets': ['RG_F', 'InF'],
+                             'own_load_range_N': self.FLEXOR_OWN_LOAD_RANGE_N,
+                             'opposite_support_range_N': self.FLEXOR_OPPOSITE_SUPPORT_RANGE_N,
+                             'max_nA': self.FLEXOR_LOAD_MAX_NA,
+                         },
                          'ib_threshold_fraction': IB_THRESHOLD_FRACTION,
                          'ib_half_saturation_above_threshold_fraction': self.IB_HALF_SATURATION_FRACTION,
                          'ib_input': 'homonymous ankle tendon tension divided by its peak force',
@@ -159,22 +169,36 @@ class TreadmillReceptors:
         clamp.dur = 1e9
         return clamp
 
+    def _filtered_load(self, row, channel, decay):
+        load = row[f'{channel}_contact_N']
+        sensed = load + decay * (self.cut_load.get(channel, load) - load)
+        self.cut_load[channel] = sensed
+        return sensed
+
     def update(self, row, start_ms, _end_ms):
         currents = {}
         decay = (0. if self.last_sample_ms is None else
                  math.exp(-(start_ms - self.last_sample_ms) / self.CUT_FILTER_MS))
         self.last_sample_ms = start_ms
-        for side in SIDES:
-            load = row[f'{side}_contact_N']
-            sensed = load + decay * (self.cut_load.get(side, load) - load)
-            self.cut_load[side] = sensed
-            row[f'{side}_CUT_filtered_load_N'] = sensed
-            load_above_threshold = max(0., sensed - CUT_THRESHOLD_N)
-            current = ((1 - BWS) * self.CUT_MAX_NA * load_above_threshold /
-                       (self.CUT_HALF_SATURATION_N + load_above_threshold))
+        loads = {side: self._filtered_load(row, side, decay) for side in SIDES}
+        for side, opposite in zip(SIDES, reversed(SIDES)):
+            row[f'{side}_CUT_filtered_load_N'] = loads[side]
+            local_currents = []
             for n in range(1, self.cut_fields + 1):
-                currents[f'{side}_CV{n}_current_nA'] = current
-            row[f'{side}_CUT_current_nA'] = current
+                channel = f'{side}_CV{n}'
+                sensed = self._filtered_load(row, channel, decay)
+                row[f'{channel}_filtered_load_N'] = sensed
+                # Preserve the old CUT response when the load is uniform over all fields.
+                excess = max(0., self.cut_fields * sensed - CUT_THRESHOLD_N)
+                current = (1 - BWS) * self.CUT_MAX_NA * excess / (self.CUT_HALF_SATURATION_N + excess)
+                currents[f'{channel}_current_nA'] = current
+                local_currents.append(current)
+            row[f'{side}_CUT_current_nA'] = sum(local_currents) / self.cut_fields
+
+            own_load = load_rate(loads[side], *self.FLEXOR_OWN_LOAD_RANGE_N, 1.)
+            support = load_rate(loads[opposite], *self.FLEXOR_OPPOSITE_SUPPORT_RANGE_N, 1.)
+            # The inhibitory input falls as the ipsilateral paw unloads and the other supports.
+            currents[f'{side}_In_load_F_current_nA'] = self.FLEXOR_LOAD_MAX_NA * (1. - (1. - own_load) * support)
             for phase in PHASE_GROUPS:
                 group = f'{side}_ankle_{phase}'
                 tension = row[f'{group}_force_N'] / PEAK_FORCE_N[f'ankle_{phase}']

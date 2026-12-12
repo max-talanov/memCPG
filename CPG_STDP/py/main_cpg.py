@@ -194,6 +194,8 @@ if __name__ == '__main__':
                 if NEURAL_FEEDBACK:
                     for leg in legs:
                         leg.add_neural_locomotor_inputs()
+                    for leg in legs:
+                        leg.add_flexor_load_inhibition()
                     feedback = TreadmillReceptors(legs)
                 else:
                     feedback = TreadmillFeedback(legs, cut=LIVE_CUT, ib=LIVE_IB)
@@ -213,6 +215,7 @@ if __name__ == '__main__':
                     pools += (('CV', leg.CV), ('Ib_aff_E', leg.Ib_aff_E), ('Ib_aff_F', leg.Ib_aff_F))
                 if NEURAL_FEEDBACK:
                     pools += (('Ia_hip_F', leg.Ia_hip_F), ('InE', leg.InE), ('InF', leg.InF),
+                              ('In_load_F', leg.In_load_F),
                               ('In1', leg.In1), ('V0d', leg.V0d), ('V0v', leg.V0v),
                               ('V2a', leg.V2a))
                     pools += tuple((f'PF_{group}', gids) for group, gids in leg.treadmill_patterns.items())

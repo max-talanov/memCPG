@@ -122,6 +122,10 @@ KNEE_EXTENSOR_INHIBITION_RISE_MS = 1.
 KNEE_EXTENSOR_INHIBITION_DECAY_MS = 12.
 KNEE_EXTENSOR_INHIBITION_DELAY_MS = 1.
 KNEE_EXTENSOR_INHIBITION_REVERSAL_MV = -80.
+FLEXOR_LOAD_INHIBITION = {
+    'total_uS': .02, 'rise_ms': .8, 'decay_ms': 6.,
+    'delay_ms': 1., 'reversal_mV': -75.,
+}
 LIVE_CUT = STEP_INPUTS in {'feedback', 'feedback-cut', 'neural'}
 LIVE_IB = STEP_INPUTS in {'feedback', 'feedback-ib', 'neural'}
 if (LIVE_CUT or LIVE_IB) and not TREADMILL_ENABLED:

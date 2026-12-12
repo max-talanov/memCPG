@@ -15,6 +15,13 @@ ANKLE_PATH_ARMS_M = {'ankle_E': -.006, 'ankle_F': .0051}
 KNEE_F_HIP_ARM_M = -.0025  # biceps femoris also extends the hip
 PEAK_FORCE_N = {'ankle_E': 3.5, 'ankle_F': 5.6, 'hip_E': 4., 'hip_F': 15.7,
                 'knee_E': 4., 'knee_F': 3.1}
+# Initial kinetics calibrated on short replays of the recorded muscle voltage and length.
+NEURAL_ACTIVATION_KINETICS = {
+    'ankle_E': {'release_decay_ms': 9., 'am_rise_scale': .85, 'am_fall_scale': .40},
+    'ankle_F': {'release_decay_ms': 25., 'am_rise_scale': .27, 'am_fall_scale': .75},
+    'knee_E': {'release_decay_ms': 17., 'am_rise_scale': .85, 'am_fall_scale': .58},
+    'knee_F': {'release_decay_ms': 25., 'am_rise_scale': .50, 'am_fall_scale': .75},
+}
 # Representative path and optimal fibre lengths (mm). The longer fibres of
 # the proximal flexors accommodate the excursion from their moment arms.
 PROXIMAL_FLEXOR_LENGTHS_MM = {'hip_F': (55.5, 23.6), 'knee_F': (51., 34.)}
@@ -307,6 +314,8 @@ class TreadmillBody:
             for part in ('foot', 'toe'):
                 geom = model.geom(f'{part}_m_geom_{side}').id
                 row[f'{side}_{part}_contact_N'] = geom_loads[geom]
+                if part == 'foot':
+                    row[f'{side}_paw_forward_position_mm'] = 1000 * data.geom_xpos[geom, 0]
             if self.cut_fields:
                 for layer, load in enumerate(local_loads[side], 1):
                     row[f'{side}_CV{layer}_contact_N'] = float(load)
@@ -327,6 +336,8 @@ class TreadmillBody:
 
 class TreadmillCoupling:
     def __init__(self, h, pc, legs, exchange_ms, tstop_ms, feedback=None):
+        from constants import NEURAL_FEEDBACK
+
         if not math.isfinite(exchange_ms) or exchange_ms <= 0:
             raise ValueError('CPG_TREADMILL_DT_MS must be finite and positive')
         if len(legs) != len(SIDES):
@@ -341,6 +352,8 @@ class TreadmillCoupling:
         self.metadata = self._on_master(self._make_body)
         if feedback is not None:
             self.metadata['sensory_feedback'] = feedback.metadata
+        activation_kinetics = NEURAL_ACTIVATION_KINETICS if NEURAL_FEEDBACK else {}
+        self.metadata['activation_kinetics'] = activation_kinetics
         self.counts = [len(leg.treadmill_muscles[group]) for leg in legs for group in GROUPS]
         self.pools = [tuple(pc.gid2cell(gid) for gid in leg.treadmill_muscles[group]
                             if pc.gid_exists(gid)) for leg in legs for group in GROUPS]
@@ -350,12 +363,20 @@ class TreadmillCoupling:
             for cell in cells:
                 cell.configure_mechanics(rest_mm, fiber_length_mm=fibre_mm)
                 cell.set_musculotendon_length(path_mm)
+                kinetics = activation_kinetics.get(group)
                 for segment in cell.muscle_unit:
                     segment.p0_fHill = PEAK_FORCE_N[group]
                     if not hasattr(segment, 'passive_start_fHill'):
                         raise RuntimeError('Recompile NEURON mechanisms: nrnivmodl mod_files '
                                            '(treadmill requires passive fibre initialization)')
                     segment.passive_start_fHill = 1
+                    if kinetics is not None:
+                        if not hasattr(segment, 'am_rise_scale_CaSP'):
+                            raise RuntimeError('Recompile NEURON mechanisms: nrnivmodl mod_files '
+                                               '(treadmill requires updated CaSP kinetics)')
+                        segment.t2_CaSP = kinetics['release_decay_ms']
+                        segment.am_rise_scale_CaSP = kinetics['am_rise_scale']
+                        segment.am_fall_scale_CaSP = kinetics['am_fall_scale']
 
     def _make_body(self):
         from constants import TREADMILL_LEADING_SIDE
