@@ -45,7 +45,7 @@ def addpool(leg, num, name, neurontype="int") -> list:
         # Only create cell if this rank is responsible for this neuron
         if owner_rank == rank:
             if neurontype.lower() == "moto":
-                cell = motoneuron(diams[i])
+                cell = motoneuron(diams[i], terminal_output=NEURAL_FEEDBACK)
                 leg.motos.append(cell)
             elif neurontype.lower() == "aff":
                 cell = bioaffrat()

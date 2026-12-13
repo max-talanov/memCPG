@@ -95,6 +95,9 @@ class muscle(object):
         # CaSP и fHill в muscle_unit:
         self.muscle_unit.insert('CaSP')
         self.muscle_unit.insert('fHill')
+        if not hasattr(self.muscle_unit(0.5), 'calcium_total_CaSP'):
+            raise RuntimeError('Recompile NEURON mechanisms: nrnivmodl mod_files '
+                               '(the muscle requires the conservative calcium solver)')
         # Explicit mechanical variables replace the old Cl/Mg transport.
         try:
             for seg in self.muscle_unit:

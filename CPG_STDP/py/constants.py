@@ -122,6 +122,10 @@ KNEE_EXTENSOR_INHIBITION_RISE_MS = 1.
 KNEE_EXTENSOR_INHIBITION_DECAY_MS = 12.
 KNEE_EXTENSOR_INHIBITION_DELAY_MS = 1.
 KNEE_EXTENSOR_INHIBITION_REVERSAL_MV = -80.
+FLEXOR_LOAD_INHIBITION = {
+    'total_uS': .02, 'rise_ms': .8, 'decay_ms': 6.,
+    'delay_ms': 1., 'reversal_mV': -75.,
+}
 LIVE_CUT = STEP_INPUTS in {'feedback', 'feedback-cut', 'neural'}
 LIVE_IB = STEP_INPUTS in {'feedback', 'feedback-ib', 'neural'}
 if (LIVE_CUT or LIVE_IB) and not TREADMILL_ENABLED:
@@ -179,6 +183,7 @@ for name, value in (('CPG_TONIC_NA', NEURAL_TONIC_NA), ('CPG_HIP_IA_SCALE', HIP_
     if not np.isfinite(value) or value < 0:
         raise ValueError(f'{name} must be finite and non-negative')
 HIP_IA_RG_WEIGHT = .006
+HIP_IA_KNEE_PF_WEIGHT = .004
 FLEXOR_NAP_GBAR = .003
 FLEXOR_TONIC_RATIO = .70
 
