@@ -19,7 +19,7 @@ NEURON {
 	::simulation::
 	RANGE spk_index, t_axon, R
 	POINTER fiber_length
-	RANGE activation, fiber_length0, length_reference
+	RANGE activation, fiber_length0, length_reference, calcium_total
 }
 
 PARAMETER {
@@ -32,7 +32,7 @@ PARAMETER {
 	k6i = 150		: ms-1
 	k = 850			: M-1
 	SF_AM = 5
-	Rmax = 10		: ms-1
+	Rmax = 3		: ms-1, calibrated with a conserved store against twitch and burst forces
 	Umax = 2000		: M-1*ms-1
 	t1 = 3			: ms
 	t2 = 25			: ms
@@ -89,31 +89,38 @@ ASSIGNED {
 	last_spk	(ms)
 	release_start (ms)
 	open_at_start
+	release_rate
 	acm
 	activation
+	calcium_total
 }
 
 BREAKPOINT {
 
 	SPK_DETECT (v, t)
-	CaR (CaSR, t)
+	update_release_rate(t)
 
-	SOLVE state METHOD cnexp
+	: The calcium compartments are coupled. Solve their exchange together.
+	SOLVE state METHOD derivimplicit
 
 	::isometric and isokinetic condition::
+	R = CaSR*release_rate
 	set_activation()
 }
 
-DERIVATIVE state { LOCAL Uval
+DERIVATIVE state { LOCAL sr_binding, buffer_binding, troponin_binding, exchange
 	rate (length_reference + fiber_length - fiber_length0, CaT, AM, t)
 
-	Uval = U(Ca)
-	CaSR' = -k1*CS0*CaSR + (k1*CaSR+k2)*CaSRCS - R + Uval
-	CaSRCS' = k1*CS0*CaSR - (k1*CaSR+k2)*CaSRCS
+	sr_binding = k1*CaSR*(CS0-CaSRCS) - k2*CaSRCS
+	buffer_binding = k3*Ca*(B0-CaB) - k4*CaB
+	troponin_binding = k5*Ca*(T0-CaT) - k6*CaT
+	exchange = CaSR*release_rate - U(Ca)
 
-	Ca' = - k5*T0*Ca + (k5*Ca+k6)*CaT - k3*B0*Ca + (k3*Ca+k4)*CaB + R - Uval
-	CaB' = k3*B0*Ca - (k3*Ca+k4)*CaB
-	CaT' = k5*T0*Ca - (k5*Ca+k6)*CaT
+	CaSR' = -sr_binding - exchange
+	CaSRCS' = sr_binding
+	Ca' = exchange - buffer_binding - troponin_binding
+	CaB' = buffer_binding
+	CaT' = troponin_binding
 
 	AM' = (AMinf -AM)/AMtau
 }
@@ -147,14 +154,14 @@ FUNCTION release_fraction(elapsed (ms)) {
 	release_fraction = (1 - (1-open_at_start)*exp(-elapsed/t1))*exp(-elapsed/t2)
 }
 
-PROCEDURE CaR (CaSR (M), t (ms)) {
+PROCEDURE update_release_rate(t (ms)) {
 	if (R_On == 1 && t >= last_spk && last_spk > release_start) {
 		: Recruit the remaining channels without closing those still open.
 		if (release_start >= 0) { open_at_start = release_fraction(last_spk-release_start) }
 		release_start = last_spk
 	}
-	R = 0
-	if (release_start >= 0) { R = CaSR*Rmax*release_fraction(t-release_start) }
+	release_rate = 0
+	if (release_start >= 0) { release_rate = Rmax*release_fraction(t-release_start) }
 }
 
 PROCEDURE rate (length_coordinate, CaT (M), AM (M), t(ms)) { LOCAL x
@@ -172,6 +179,7 @@ PROCEDURE rate (length_coordinate, CaT (M), AM (M), t(ms)) { LOCAL x
 
 PROCEDURE set_activation() {
 	activation = AM^alpha
+	calcium_total = CaSR + CaSRCS + Ca + CaB + CaT
 }
 
 INITIAL {
@@ -184,6 +192,8 @@ INITIAL {
 	set_activation()
 	last_spk = -1e9
 	release_start = -1e9
+	release_rate = 0
+	R = 0
 	open_at_start = 0
 	spk_index = 0
 	R_On = 0

@@ -55,6 +55,8 @@ def save_run_metadata(legs=(), treadmill=None, archive=None):
             'left' if leg.leg_l else 'right': leg.ia_spindle_map for leg in legs
         }
     if NEURAL_FEEDBACK:
+        from motoneuron import MOTOR_NODE_PARAMETERS
+
         metadata['neural_feedback'] = {'cut_rg_scale': NEURAL_CUT_RG_SCALE,
                                        'cut_rg_stdp_enabled': False,
                                        'ib_rg_scale': NEURAL_IB_RG_SCALE, 'ib_mn_scale': NEURAL_IB_MN_SCALE,
@@ -65,7 +67,10 @@ def save_run_metadata(legs=(), treadmill=None, archive=None):
                                        'flexor_nap_S_per_cm2': FLEXOR_NAP_GBAR,
                                        'hip_ia_rg_weight': HIP_IA_RG_WEIGHT,
                                        'hip_ia_InF_weight': HIP_IA_RG_WEIGHT, 'hip_ia_scale': HIP_IA_SCALE,
+                                       'hip_ia_PF_knee_F_weight': HIP_IA_KNEE_PF_WEIGHT,
                                        'In_load_F_inhibition': FLEXOR_LOAD_INHIBITION,
+                                       'motor_output': {'source': 'last axon node',
+                                                        'axnode_parameters': MOTOR_NODE_PARAMETERS},
                                        'motor_pattern': 'direct ankle; proximal PF with fast synapses'}
     if treadmill is not None:
         metadata['treadmill'] = treadmill.metadata
@@ -90,7 +95,8 @@ def _treadmill_recording_attrs(group, treadmill):
                                'Sensory commands are held over the next exchange interval.')
     group.attrs['passive_fiber_force'] = 'Hill fibre component; not a separate force applied to MuJoCo.'
     group.attrs['joint_torques'] = ('Positive follows the MuJoCo hinge axis. Constraint torque includes '
-                                  'contact, joint limits and friction; muscle torque is from tendon actuators.')
+                                  'contact, joint limits and friction. Muscle torque is from tendon actuators '
+                                  'and passive torque includes joint elasticity and damping.')
     group.attrs['paw_forward_position'] = 'MuJoCo world x of the foot geometry centre; the belt moves toward -x.'
 
 
@@ -155,6 +161,14 @@ def save_treadmill_recordings(treadmill, version, archive=None):
     supported = ''.join(event['side'] for event in swings if event['opposite_contact_fraction'] >= .5)
     print(f'Swings with opposite paw in contact for >=50%: L={supported.count("L")}, '
           f'R={supported.count("R")}, order={supported or "none"}')
+    if 'L_paw_forward_position_mm' in treadmill.history:
+        midpoint = (treadmill.history['time_ms'][0] + treadmill.history['time_ms'][-1]) / 2
+        forward_supported = ''.join(event['side'] for event in swings
+                                    if event['liftoff_ms'] >= midpoint
+                                    and event['forward_displacement_mm'] > 0
+                                    and event['opposite_contact_fraction'] >= .5)
+        print(f'Forward supported swings in second half: L={forward_supported.count("L")}, '
+              f'R={forward_supported.count("R")}, order={forward_supported or "none"}')
     plot_treadmill_history(treadmill.history, stem + '.png')
 
 

@@ -334,7 +334,8 @@ class LEG:
 
     def add_flexor_load_inhibition(self):
         self.In_load_F = addpool(self, self.nInt, 'In_load_F', 'int')
-        self._add_somatic_inhibition(self.In_load_F, self.RG_F + self.InF, **FLEXOR_LOAD_INHIBITION)
+        targets = self.RG_F + self.InF + self.treadmill_patterns['knee_F']
+        self._add_somatic_inhibition(self.In_load_F, targets, **FLEXOR_LOAD_INHIBITION)
 
     def add_neural_locomotor_inputs(self):
         self.Ia_hip_F = addpool(self, self.nAff, 'Ia_hip_F', 'aff')
@@ -342,6 +343,9 @@ class LEG:
             self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
                 self, self.Ia_hip_F, target, HIP_IA_RG_WEIGHT, 2,
                 pre_name='Ia_hip_F', post_name=target_name, N=12))
+        self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
+            self, self.Ia_hip_F, self.treadmill_patterns['knee_F'], HIP_IA_KNEE_PF_WEIGHT, 2,
+            pre_name='Ia_hip_F', post_name='PF_knee_F', N=8))
 
         for pool, conductance, tonic_nA in ((self.RG_E, 0., NEURAL_TONIC_NA),
                                            (self.RG_F, FLEXOR_NAP_GBAR, NEURAL_TONIC_NA * FLEXOR_TONIC_RATIO)):

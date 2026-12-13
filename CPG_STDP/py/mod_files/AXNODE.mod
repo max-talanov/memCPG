@@ -22,6 +22,7 @@ NEURON {
 	NONSPECIFIC_CURRENT ik
 	NONSPECIFIC_CURRENT il
 	RANGE gnapbar, gnabar, gkbar, gl, ena, ek, el
+	RANGE node_temperature
 	RANGE mp_inf, m_inf, h_inf, s_inf
 	RANGE tau_mp, tau_m, tau_h, tau_s
 }
@@ -42,6 +43,7 @@ PARAMETER {
 	ek      = -90.0 (mV)
 	el	= -70.0 (mV)
 	celsius		(degC)
+	node_temperature = -1 (degC) : negative uses NEURON's global temperature
 	dt              (ms)
 	v               (mV)
 	vtraub=-80
@@ -111,14 +113,16 @@ DERIVATIVE states {   : exact Hodgkin-Huxley equations
 
 UNITSOFF
 
-INITIAL {
+INITIAL { LOCAL temperature
 :
 :	Q10 adjustment
 :
 
-	q10_1 = 2.2 ^ ((celsius-20)/ 10 )
-	q10_2 = 2.9 ^ ((celsius-20)/ 10 )
-	q10_3 = 3.0 ^ ((celsius-36)/ 10 )
+	temperature = celsius
+	if (node_temperature >= 0) { temperature = node_temperature }
+	q10_1 = 2.2 ^ ((temperature-20)/ 10 )
+	q10_2 = 2.9 ^ ((temperature-20)/ 10 )
+	q10_3 = 3.0 ^ ((temperature-36)/ 10 )
 
 	evaluate_fct(v)
 	mp = mp_inf

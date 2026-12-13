@@ -183,6 +183,7 @@ for name, value in (('CPG_TONIC_NA', NEURAL_TONIC_NA), ('CPG_HIP_IA_SCALE', HIP_
     if not np.isfinite(value) or value < 0:
         raise ValueError(f'{name} must be finite and non-negative')
 HIP_IA_RG_WEIGHT = .006
+HIP_IA_KNEE_PF_WEIGHT = .004
 FLEXOR_NAP_GBAR = .003
 FLEXOR_TONIC_RATIO = .70
 

@@ -9,6 +9,9 @@ import random
 # from muscle import muscle
 from axon import Axon
 
+MOTOR_NODE_PARAMETERS = {'node_temperature': 36., 'gnabar': 4.2, 'el': -80.}
+
+
 class motoneuron(Axon):
     '''
     Motoneuron class with parameters:
@@ -23,7 +26,7 @@ class motoneuron(Axon):
         3D coordinates
     '''
 
-    def __init__(self, diam):
+    def __init__(self, diam, *, terminal_output=False):
         # print 'construct ', self
         # create axon
         self.all = None
@@ -31,6 +34,16 @@ class motoneuron(Axon):
         self.soma = None
         self.diam = diam
         super().__init__(10)
+        self.output_node = self.node[-1] if terminal_output else self.node[0]
+        if terminal_output:
+            for node in self.node:
+                node.uninsert('hh')
+                node.insert('axnode')
+                if not hasattr(node, 'node_temperature_axnode'):
+                    raise RuntimeError('Recompile NEURON mechanisms: nrnivmodl mod_files '
+                                       '(terminal motor output requires updated AXNODE)')
+                for name, value in MOTOR_NODE_PARAMETERS.items():
+                    setattr(node, f'{name}_axnode', value)
         self.topol()
         self.subsets()
         self.geom()
@@ -170,7 +183,7 @@ class motoneuron(Axon):
         nc: NEURON NetCon
             connection between neurons
         '''
-        nc = h.NetCon(self.node[0](0.5)._ref_v, target, sec=self.node[0])
+        nc = h.NetCon(self.output_node(0.5)._ref_v, target, sec=self.output_node)
         nc.threshold = -20
         return nc
 

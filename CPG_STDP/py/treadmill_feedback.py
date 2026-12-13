@@ -110,9 +110,11 @@ class TreadmillReceptors:
     CUT_MAX_NA = .58
     CUT_HALF_SATURATION_N = .015
     CUT_FILTER_MS = 5.
-    FLEXOR_OWN_LOAD_RANGE_N = (.05, .30)
-    FLEXOR_OPPOSITE_SUPPORT_RANGE_N = (.06, .20)
-    FLEXOR_LOAD_MAX_NA = .28
+    # Fractions of the nominal weight left on the two paws by the support.
+    FLEXOR_OWN_LOAD_FRACTIONS = (.06, .60)
+    FLEXOR_OPPOSITE_SUPPORT_FRACTIONS = (.06, .28)
+    FLEXOR_OPPOSITE_BRAKE_FRACTION = .35
+    FLEXOR_LOAD_MAX_NA = .38
     IB_MAX_NA = 1.5
     IB_HALF_SATURATION_FRACTION = .25
     IA_REST_NA = {'E': .50, 'F': .70}  # near-threshold E, tonic F at reference length
@@ -147,9 +149,10 @@ class TreadmillReceptors:
                              self.CUT_HALF_SATURATION_N / self.cut_fields,
                          'cut_filter_ms': self.CUT_FILTER_MS,
                          'flexor_load_inhibition': {
-                             'interneurons': 'In_load_F', 'targets': ['RG_F', 'InF'],
-                             'own_load_range_N': self.FLEXOR_OWN_LOAD_RANGE_N,
-                             'opposite_support_range_N': self.FLEXOR_OPPOSITE_SUPPORT_RANGE_N,
+                             'interneurons': 'In_load_F', 'targets': ['RG_F', 'InF', 'PF_knee_F'],
+                             'own_load_fractions': self.FLEXOR_OWN_LOAD_FRACTIONS,
+                             'opposite_support_fractions': self.FLEXOR_OPPOSITE_SUPPORT_FRACTIONS,
+                             'opposite_brake_fraction': self.FLEXOR_OPPOSITE_BRAKE_FRACTION,
                              'max_nA': self.FLEXOR_LOAD_MAX_NA,
                          },
                          'ib_threshold_fraction': IB_THRESHOLD_FRACTION,
@@ -162,6 +165,14 @@ class TreadmillReceptors:
                          'hip_ia_stretch_threshold_fraction': self.HIP_IA_STRETCH_THRESHOLD,
                          'hip_ia_full_stretch_fraction': self.HIP_IA_FULL_STRETCH,
                          'hip_ia_velocity_nA_per_mm_s': self.HIP_IA_VELOCITY_NA_PER_MM_S}
+
+    def configure_paw_load(self, nominal_load_n):
+        self.own_load_range_n = tuple(nominal_load_n * fraction for fraction in self.FLEXOR_OWN_LOAD_FRACTIONS)
+        self.opposite_support_range_n = tuple(nominal_load_n * fraction
+                                              for fraction in self.FLEXOR_OPPOSITE_SUPPORT_FRACTIONS)
+        self.metadata['flexor_load_inhibition'].update(
+            nominal_paw_load_N=nominal_load_n, own_load_range_N=self.own_load_range_n,
+            opposite_support_range_N=self.opposite_support_range_n)
 
     @staticmethod
     def _clamp(gid):
@@ -195,10 +206,11 @@ class TreadmillReceptors:
                 local_currents.append(current)
             row[f'{side}_CUT_current_nA'] = sum(local_currents) / self.cut_fields
 
-            own_load = load_rate(loads[side], *self.FLEXOR_OWN_LOAD_RANGE_N, 1.)
-            support = load_rate(loads[opposite], *self.FLEXOR_OPPOSITE_SUPPORT_RANGE_N, 1.)
-            # The inhibitory input falls as the ipsilateral paw unloads and the other supports.
-            currents[f'{side}_In_load_F_current_nA'] = self.FLEXOR_LOAD_MAX_NA * (1. - (1. - own_load) * support)
+            own_load = load_rate(loads[side], *self.own_load_range_n, 1.)
+            support = load_rate(loads[opposite], *self.opposite_support_range_n, 1.)
+            opposite_brake = self.FLEXOR_OPPOSITE_BRAKE_FRACTION * (1. - support)
+            brake = own_load + (1. - own_load) * opposite_brake
+            currents[f'{side}_In_load_F_current_nA'] = self.FLEXOR_LOAD_MAX_NA * brake
             for phase in PHASE_GROUPS:
                 group = f'{side}_ankle_{phase}'
                 tension = row[f'{group}_force_N'] / PEAK_FORCE_N[f'ankle_{phase}']
