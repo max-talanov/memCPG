@@ -28,7 +28,11 @@ NEURAL_ACTIVATION_KINETICS = {
 # the proximal flexors accommodate the excursion from their moment arms.
 PROXIMAL_FLEXOR_LENGTHS_MM = {'hip_F': (55.5, 23.6), 'knee_F': (51., 34.)}
 SOURCE_ANKLE_NEUTRAL_RAD = 1.59  # in the validation rig's coordinate convention
+ANKLE_MIN_INTERIOR_RAD = math.radians(30)
+ANKLE_SPRING_INTERIOR_RAD = math.radians(48)
+FLAT_SHANK_CLEARANCE_M = .0035
 ANKLE_PASSIVE_STIFFNESS_SCALE = .80
+ANKLE_EXTENSION_STIFFNESS_RATIO = .90
 KNEE_PASSIVE_STIFFNESS_NM_PER_RAD = .008
 KNEE_PASSIVE_REFERENCE_RAD = .10
 TOE_RANGE_RAD = (-.8, .3)
@@ -50,6 +54,25 @@ def source_path():
     from constants import CPG_TREADMILL_XML
 
     return CPG_TREADMILL_XML
+
+
+def _position_sole(world, side):
+    shank = world.find(f".//geom[@name='shank_m_geom_{side}']")
+    shank.set('contype', '2')
+    shank.set('conaffinity', '1')
+    body = world.find(f".//body[@name='foot_m_{side}']")
+    foot = body.find(f"geom[@name='foot_m_geom_{side}']")
+    heel, forefoot = np.fromstring(foot.get('fromto'), sep=' ').reshape(2, 3)
+    dx, _, dz = forefoot - heel
+    down = np.array([dz, 0., -dx]) / math.hypot(dx, dz)
+    sole_depth = float(heel @ down) + float(foot.get('size').split()[0])
+    target = float(shank.get('size').split()[0]) + FLAT_SHANK_CLEARANCE_M
+    shift = max(0., target - sole_depth) * down
+    foot.set('fromto', ' '.join(map(str, np.r_[heel + shift, forefoot + shift])))
+    for element in body.findall('site') + body.findall('body'):
+        pos = np.fromstring(element.get('pos'), sep=' ')
+        element.set('pos', ' '.join(map(str, pos + shift)))
+    return math.atan2(dz, dx)
 
 
 def make_force_scene(xml, controlled_mass_kg, exchange_ms, belt_mps):
@@ -113,11 +136,9 @@ def make_force_scene(xml, controlled_mass_kg, exchange_ms, belt_mps):
         toe.set('stiffness', '.004')
         # A passive toe yields upward under load and has limited downward curl.
         toe.set('range', ' '.join(map(str, TOE_RANGE_RAD)))
-        foot = world.find(f".//geom[@name='foot_m_geom_{side}']")
-        heel, forefoot = np.fromstring(foot.get('fromto'), sep=' ').reshape(2, 3)
-        dx, _, dz = forefoot - heel
+        sole_pitch = _position_sole(world, side)
         ankle = world.find(f".//joint[@name='ankle_m_{side}']")
-        ankle.set('ref', str(sum(NEUTRAL_ANGLES.values()) - math.atan2(dz, dx)))
+        ankle.set('ref', str(sum(NEUTRAL_ANGLES.values()) - sole_pitch))
         for group in GROUPS:
             joint = group.split('_')[0]
             tendon_name = f'{group}_path_{side}'
@@ -154,6 +175,7 @@ class TreadmillBody:
         self.paw_geoms = {side: {model.geom(f'{part}_m_geom_{side}').id for part in ('foot', 'toe')}
                           for side in SIDES}
         self.paw_side = {geom: side for side, geoms in self.paw_geoms.items() for geom in geoms}
+        self.shank_geoms = {s: model.geom(f'shank_m_geom_{s}').id for s in SIDES}
         self.pelvis_support_id = model.actuator(PELVIS_SUPPORT_ACTUATOR).id
         pelvis_joint = model.joint(PELVIS_JOINT).id
         self.pelvis_qpos = int(model.jnt_qposadr[pelvis_joint])
@@ -182,14 +204,38 @@ class TreadmillBody:
         belt_pos[2] = min(self._paw_bottom(side) for side in SIDES) + .0005
         root = ET.fromstring(scene)
         root.find("worldbody/geom[@name='treadmill']").set('pos', ' '.join(map(str, belt_pos)))
+        self.ankle_interior_offset = {}
+        ankle_springs = {}
         for side in SIDES:
             ankle = root.find(f".//joint[@name='ankle_m_{side}']")
-            offset = standing_ankles[side] - SOURCE_ANKLE_NEUTRAL_RAD
-            limits = np.fromstring(ankle.get('range'), sep=' ') + offset
+            pivot = data.joint(f'ankle_m_{side}').xanchor
+            u = data.joint(f'knee_m_{side}').xanchor - pivot
+            v = data.joint(f'toe_m_jnt_{side}').xanchor - pivot
+            interior = math.atan2(u[2] * v[0] - u[0] * v[2], u @ v)
+            offset = self.ankle_interior_offset[side] = interior - standing_ankles[side]
+            limits = np.fromstring(ankle.get('range'), sep=' ')
+            limits += standing_ankles[side] - SOURCE_ANKLE_NEUTRAL_RAD
+            limits[0] = max(limits[0], ANKLE_MIN_INTERIOR_RAD - offset)
+            if not (limits[0] < ANKLE_SPRING_INTERIOR_RAD - offset < limits[1]
+                    and limits[0] < standing_ankles[side] < limits[1]):
+                raise ValueError(f'Incompatible ankle geometry or limits on side {side}')
             ankle.set('range', ' '.join(map(str, limits)))
             ankle_id = self.joint_ids[side]['ankle']
-            ankle.set('springref', str(NEUTRAL_ANGLES['ankle']))
-            ankle.set('stiffness', str(ANKLE_PASSIVE_STIFFNESS_SCALE * model.jnt_stiffness[ankle_id]))
+            neutral = ANKLE_SPRING_INTERIOR_RAD - offset
+            flexion_k = float(ANKLE_PASSIVE_STIFFNESS_SCALE * model.jnt_stiffness[ankle_id])
+            extension_k = flexion_k * ANKLE_EXTENSION_STIFFNESS_RATIO
+            ankle.set('springref', str(neutral))
+            ankle.set('stiffness', str(extension_k))
+            supplement = ET.SubElement(
+                root.find('tendon'), 'fixed', name=f'ankle_flexion_spring_{side}',
+                stiffness=str(flexion_k - extension_k), springlength=f'{neutral} {neutral + math.pi}')
+            ET.SubElement(supplement, 'joint', joint=ankle.get('name'), coef='1')
+            ankle_springs[side] = {
+                'reference_rad': neutral, 'reference_interior_rad': ANKLE_SPRING_INTERIOR_RAD,
+                'stiffness_Nm_per_rad': extension_k,
+                'flexion_stiffness_Nm_per_rad': flexion_k,
+                'extension_stiffness_Nm_per_rad': extension_k,
+            }
         self.model = model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding='unicode'))
         self.data = data = mujoco.MjData(model)
         data.qpos[:] = standing_qpos
@@ -263,12 +309,14 @@ class TreadmillBody:
             'knee_F_dlength_dhip_m_per_rad': KNEE_F_HIP_ARM_M,
             'ankle_length_reference_angles_rad': dict.fromkeys(SIDES, ANKLE_PATH_REFERENCE_RAD),
             'standing_ankle_angles_rad': standing_ankles,
+            'ankle_interior_offset_rad': self.ankle_interior_offset,
+            'flat_shank_clearance_m': FLAT_SHANK_CLEARANCE_M,
+            'ankle_interior_limits_rad': {
+                s: (model.jnt_range[joints['ankle']] + self.ankle_interior_offset[s]).tolist()
+                for s, joints in self.joint_ids.items()},
             'ankle_limits_rad': {side: model.jnt_range[joints['ankle']].tolist()
                                  for side, joints in self.joint_ids.items()},
-            'ankle_passive_spring': {
-                side: {'stiffness_Nm_per_rad': float(model.jnt_stiffness[joints['ankle']]),
-                       'reference_rad': float(model.qpos_spring[model.jnt_qposadr[joints['ankle']]])}
-                for side, joints in self.joint_ids.items()},
+            'ankle_passive_spring': ankle_springs,
             'knee_passive_spring': {
                 'stiffness_Nm_per_rad': KNEE_PASSIVE_STIFFNESS_NM_PER_RAD,
                 'reference_rad': KNEE_PASSIVE_REFERENCE_RAD,
@@ -280,22 +328,28 @@ class TreadmillBody:
             'initial_path_length_mm': self.lengths_mm().tolist(),
         }
 
-    def _paw_bottom(self, side):
+    def _capsule_bottom(self, g):
         model, data = self.model, self.data
-        return min(float(data.geom_xpos[g, 2] - model.geom_size[g, 0]
-                         - model.geom_size[g, 1] * abs(data.geom_xmat[g, 8]))
-                   for g in self.paw_geoms[side])
+        return float(data.geom_xpos[g, 2] - model.geom_size[g, 0]
+                     - model.geom_size[g, 1] * abs(data.geom_xmat[g, 8]))
 
-    def _paw_contacts(self):
+    def _paw_bottom(self, side):
+        return min(self._capsule_bottom(g) for g in self.paw_geoms[side])
+
+    def _belt_contacts(self):
         wrench = np.zeros(6)
         for i in range(self.data.ncon):
             contact = self.data.contact[i]
             if self.belt_id not in (contact.geom1, contact.geom2):
                 continue
             geom = contact.geom2 if contact.geom1 == self.belt_id else contact.geom1
+            self.mj.mj_contactForce(self.model, self.data, i, wrench)
+            yield geom, contact.pos, float(wrench[0])
+
+    def _paw_contacts(self):
+        for geom, position, normal in self._belt_contacts():
             if geom in self.paw_side:
-                self.mj.mj_contactForce(self.model, self.data, i, wrench)
-                yield self.paw_side[geom], geom, contact.pos, float(wrench[0])
+                yield self.paw_side[geom], geom, position, normal
 
     def _standing_paw_load(self, height):
         self.data.qpos[self.pelvis_qpos] = height
@@ -380,12 +434,17 @@ class TreadmillBody:
                 row[f'{side}_{joint}_muscle_torque_Nm'] = data.qfrc_actuator[dof]
                 row[f'{side}_{joint}_passive_torque_Nm'] = data.qfrc_passive[dof]
                 row[f'{side}_{joint}_constraint_torque_Nm'] = data.qfrc_constraint[dof]
-        geom_loads = {geom: 0. for geoms in self.paw_geoms.values() for geom in geoms}
+            row[f'{side}_ankle_interior_rad'] = row[f'{side}_ankle_angle_rad'] + self.ankle_interior_offset[side]
+            row[f'{side}_ankle_spring_torque_Nm'] = data.qfrc_spring[model.jnt_dofadr[joints['ankle']]]
+        geom_loads = defaultdict(float)
         forces = {side: 0. for side in SIDES}
         local_loads = {side: np.zeros(self.cut_fields) for side in self.cut_layout}
-        for side, geom, position, normal in self._paw_contacts():
-            forces[side] += normal
+        for geom, position, normal in self._belt_contacts():
             geom_loads[geom] += normal
+            if geom not in self.paw_side:
+                continue
+            side = self.paw_side[geom]
+            forces[side] += normal
             if self.cut_fields:
                 ids, offsets, width = self.cut_layout[side]
                 axes = data.geom_xmat[ids].reshape(-1, 3, 3)[:, :, 2]
@@ -393,7 +452,11 @@ class TreadmillBody:
                 distance2 = np.sum((centres - position)**2, axis=1)
                 weights = np.exp(-.5 * (distance2 - distance2.min()) / width**2)
                 local_loads[side] += normal * weights / weights.sum()
+        belt_z = data.geom_xpos[self.belt_id, 2]
         for side, force in forces.items():
+            shank = self.shank_geoms[side]
+            row[f'{side}_shank_contact_N'] = geom_loads[shank]
+            row[f'{side}_shank_clearance_mm'] = 1000 * (self._capsule_bottom(shank) - belt_z)
             row[f'{side}_contact_N'] = force
             for part in ('foot', 'toe'):
                 geom = model.geom(f'{part}_m_geom_{side}').id
@@ -403,7 +466,7 @@ class TreadmillBody:
             if self.cut_fields:
                 for layer, load in enumerate(local_loads[side], 1):
                     row[f'{side}_CV{layer}_contact_N'] = float(load)
-            row[f'{side}_paw_clearance_mm'] = 1000 * (self._paw_bottom(side) - data.geom_xpos[self.belt_id, 2])
+            row[f'{side}_paw_clearance_mm'] = 1000 * (self._paw_bottom(side) - belt_z)
         for index, (name, length, (force, fibre, velocity)) in enumerate(zip(self.names, lengths, muscle_states)):
             row[f'{name}_path_length_mm'] = length
             row[f'{name}_fiber_length_mm'] = fibre

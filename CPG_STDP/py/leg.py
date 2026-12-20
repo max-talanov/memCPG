@@ -337,7 +337,23 @@ class LEG:
         targets = self.RG_F + self.InF + self.treadmill_patterns['knee_F']
         self._add_somatic_inhibition(self.In_load_F, targets, **FLEXOR_LOAD_INHIBITION)
 
+    def add_partial_support_inhibition(self):
+        # Protect the two routes from Ia_hip_F that bypass RG_F. Leave RG_F itself alone.
+        self.In_support_F = addpool(self, self.nInt, 'In_support_F', 'int')
+        targets = self.InF + self.treadmill_patterns['knee_F']
+        self._add_somatic_inhibition(self.In_support_F, targets, **PARTIAL_SUPPORT_INHIBITION)
+
+    def add_hip_extensor_feedback(self):
+        self.Ia_hip_E = addpool(self, self.nAff, 'Ia_hip_E', 'aff')
+        self.In_hip_E = addpool(self, self.nInt, 'In_hip_E', 'int')
+        self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
+            self, self.Ia_hip_E, self.In_hip_E, HIP_E_IA_INTERNEURON_WEIGHT, 2,
+            pre_name='Ia_hip_E', post_name='In_hip_E', N=12))
+        self._add_somatic_inhibition(self.In_hip_E, self.RG_F, **HIP_E_FLEXOR_INHIBITION)
+
     def add_neural_locomotor_inputs(self):
+        # Added after apply_bs_mode_to_cpg so the fast InE weight cannot overwrite it.
+        self._add_somatic_inhibition(self.InE, self.RG_F, **SLOW_INE_RG_F_INHIBITION)
         self.Ia_hip_F = addpool(self, self.nAff, 'Ia_hip_F', 'aff')
         for target_name, target in (('RG_F', self.RG_F), ('InF', self.InF)):
             self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
