@@ -62,13 +62,18 @@ def save_run_metadata(legs=(), treadmill=None, archive=None):
                                        'ib_rg_scale': NEURAL_IB_RG_SCALE, 'ib_mn_scale': NEURAL_IB_MN_SCALE,
                                        'flexor_ib_rg_enabled': False, 'flexor_ib_mn_excitation_enabled': False,
                                        'rg_inhibition_weight': NEURAL_RG_INHIB_WEIGHT,
+                                       'slow_InE_to_RG_F': SLOW_INE_RG_F_INHIBITION,
                                        'extensor_tonic_nA': NEURAL_TONIC_NA,
                                        'flexor_tonic_nA': NEURAL_TONIC_NA * FLEXOR_TONIC_RATIO,
                                        'flexor_nap_S_per_cm2': FLEXOR_NAP_GBAR,
                                        'hip_ia_rg_weight': HIP_IA_RG_WEIGHT,
                                        'hip_ia_InF_weight': HIP_IA_RG_WEIGHT, 'hip_ia_scale': HIP_IA_SCALE,
                                        'hip_ia_PF_knee_F_weight': HIP_IA_KNEE_PF_WEIGHT,
+                                       'Ia_hip_E_to_In_hip_E_weight': (
+                                           HIP_E_IA_INTERNEURON_WEIGHT * IA_WEIGHT_SCALE * HIP_IA_SCALE),
+                                       'In_hip_E_to_RG_F': HIP_E_FLEXOR_INHIBITION,
                                        'In_load_F_inhibition': FLEXOR_LOAD_INHIBITION,
+                                       'In_support_F_inhibition': PARTIAL_SUPPORT_INHIBITION,
                                        'motor_output': {'source': 'last axon node',
                                                         'axnode_parameters': MOTOR_NODE_PARAMETERS},
                                        'motor_pattern': 'direct ankle; proximal PF with fast synapses'}
@@ -98,6 +103,12 @@ def _treadmill_recording_attrs(group, treadmill):
                                   'contact, joint limits and friction. Muscle torque is from tendon actuators '
                                   'and passive torque includes joint elasticity and damping.')
     group.attrs['paw_forward_position'] = 'MuJoCo world x of the foot geometry centre; the belt moves toward -x.'
+    group.attrs['ankle_interior_rad'] = 'Knee–ankle–toe base angle. ankle_angle_rad remains the MuJoCo coordinate.'
+    group.attrs['ankle_spring_torque_Nm'] = ('Elastic part of passive ankle torque, including the flexion spring. '
+                                            'Positive opens the knee–ankle–toe base angle.')
+    group.attrs['liftoff_sampling'] = ('Liftoff values in completed_paw_swings_json use the first unloaded '
+                                      'sample of each completed swing, before the clearance threshold.')
+    group.attrs['shank_contact_N'] = 'Shank load on the belt, excluded from paw contact and plantar feedback.'
 
 
 def append_treadmill_history(group, treadmill):
@@ -115,11 +126,18 @@ def append_treadmill_history(group, treadmill):
     group.file.flush()
 
 
+def _leg_unloaded(history, side):
+    unloaded = np.asarray(history[f'{side}_contact_N']) <= 0.001
+    if f'{side}_shank_contact_N' in history:
+        unloaded &= np.asarray(history[f'{side}_shank_contact_N']) <= 0.001
+    return unloaded
+
+
 def completed_paw_swings(history, side):
     time = np.asarray(history['time_ms'])
     height = np.asarray(history[f'{side}_paw_clearance_mm'])
     forward = history.get(f'{side}_paw_forward_position_mm')
-    unloaded = np.asarray(history[f'{side}_contact_N']) <= 0.001
+    unloaded = _leg_unloaded(history, side)
     other_side = 'R' if side == 'L' else 'L'
     other_in_contact = np.asarray(history[f'{other_side}_contact_N']) > 0.001
     bounds = np.flatnonzero(np.diff(np.r_[False, unloaded, False]))
@@ -137,30 +155,130 @@ def completed_paw_swings(history, side):
                      'opposite_contact_fraction': float(support_fraction)}
             if forward is not None:
                 event['forward_displacement_mm'] = float(forward[stop] - forward[start])
+            if f'{side}_ankle_interior_rad' in history:
+                event['liftoff_ankle_deg'] = float(np.degrees(history[f'{side}_ankle_interior_rad'][start]))
+            for component in ('muscle', 'passive', 'spring', 'constraint'):
+                field = f'ankle_{component}_torque_Nm'
+                if f'{side}_{field}' in history:
+                    event[f'liftoff_{field}'] = float(history[f'{side}_{field}'][start])
+            event['liftoff_opposite_contact_N'] = float(history[f'{other_side}_contact_N'][start])
+            if f'{side}_In_load_F_current_nA' in history:
+                event['liftoff_In_load_F_current_nA'] = float(history[f'{side}_In_load_F_current_nA'][start])
+            for field in ('hip_E_fiber_stretch_fraction', 'Ia_hip_E_current_nA', 'hip_F_force_N'):
+                key = f'{side}_{field}'
+                if key in history:
+                    event[f'peak_{field}'] = float(max(history[key][start:stop]))
+            knee = f'{side}_knee_E_force_N'
+            sample_ms = time[start] + 60.
+            if knee in history and sample_ms < time[stop]:
+                event['knee_E_force_60ms_N'] = float(np.interp(
+                    sample_ms, time[start:stop+1], history[knee][start:stop+1]))
             swings.append(event)
     return swings
 
 
-def save_treadmill_recordings(treadmill, version, archive=None):
+def unsupported_intervals(history):
+    time = np.asarray(history['time_ms'])
+    unloaded = _leg_unloaded(history, 'L') & _leg_unloaded(history, 'R')
+    bounds = np.flatnonzero(np.diff(np.r_[False, unloaded[:-1], False]))
+    return [{'start_ms': float(time[i]), 'end_ms': float(time[j]), 'duration_ms': float(time[j] - time[i])}
+            for i, j in zip(bounds[::2], bounds[1::2])]
+
+
+def short_paw_contacts(history, max_ms=20.):
+    """Brief, bounded paw contacts. Do not merge or discard the original swings."""
+    time = np.asarray(history['time_ms'])
+    touches = []
+    for side in ('L', 'R'):
+        force = np.asarray(history[f'{side}_contact_N'])
+        bounds = np.flatnonzero(np.diff(np.r_[False, force > .001, False]))
+        for start, stop in bounds.reshape(-1, 2):
+            if start == 0 or stop == len(time) or time[stop] - time[start] > max_ms:
+                continue
+            touches.append({'side': side, 'start_ms': float(time[start]), 'end_ms': float(time[stop]),
+                            'duration_ms': float(time[stop] - time[start]),
+                            'peak_N': float(force[start:stop].max())})
+    return sorted(touches, key=lambda event: event['start_ms'])
+
+
+def gather_rg_spikes(recorders):
+    """All ranks participate, even those without any local RG cells."""
+    local = {(side, phase): [float(t) for _, vector in recorders[label, 'RG_' + phase] for t in vector]
+             for side, label in (('L', 'left'), ('R', 'right')) for phase in 'EF'}
+    gathered = pc.py_gather(local, 0)
+    if rank == 0:
+        return {key: np.sort([t for part in gathered for t in part[key]]) for key in local}
+
+
+def rg_coactivity(spikes, swings, window_ms=4., late_ms=50.):
+    """Count F spikes with at least one ipsilateral E spike within ±window_ms."""
+    result = {'window_ms': window_ms, 'late_after_liftoff_ms': late_ms, 'swings': []}
+    for side in ('L', 'R'):
+        flex = np.asarray(spikes[side, 'F'])
+        ext = np.asarray(spikes[side, 'E'])
+        paired = (np.searchsorted(ext, flex + window_ms, side='right')
+                  > np.searchsorted(ext, flex - window_ms))
+        result[side] = {'RG_F_spikes': len(flex), 'RG_E_spikes': len(ext),
+                        'paired_F_spikes': int(paired.sum())}
+        for event in swings:
+            if event['side'] != side:
+                continue
+            start, end = event['liftoff_ms'], event['landing_ms']
+            i, j, k = np.searchsorted(flex, [start, min(start + late_ms, end), end])
+            result['swings'].append({'side': side, 'liftoff_ms': start, 'landing_ms': end,
+                                     'RG_F_spikes': int(k - i), 'paired_F_spikes': int(paired[i:k].sum()),
+                                     'late_F_spikes': int(k - j), 'late_paired_F_spikes': int(paired[j:k].sum())})
+    result['swings'].sort(key=lambda event: event['liftoff_ms'])
+    return result
+
+
+def save_treadmill_recordings(treadmill, version, archive=None, rg_spikes=None):
     if rank != 0:
         return
     stem = os.path.join(file_name, f'treadmill_v{version}')
     swings = sorted((event for side in ('L', 'R') for event in completed_paw_swings(treadmill.history, side)),
                     key=lambda event: event['liftoff_ms'])
-    swing_json = json.dumps(swings)
+    unsupported = unsupported_intervals(treadmill.history)
+    touches = short_paw_contacts(treadmill.history)
+    diagnostics = {'completed_paw_swings_json': json.dumps(swings),
+                   'short_paw_contacts_json': json.dumps(touches),
+                   'unsupported_intervals_json': json.dumps(unsupported)}
+    print(f'Brief paw contacts (<=20 ms): {len(touches)}')
+    if rg_spikes is not None:
+        coactivity = rg_coactivity(rg_spikes, swings)
+        diagnostics['rg_coactivity_json'] = json.dumps(coactivity)
+        for side in ('L', 'R'):
+            stats = coactivity[side]
+            late = sum(e['late_paired_F_spikes'] for e in coactivity['swings'] if e['side'] == side)
+            print(f"{side} RG_F spikes within ±4 ms of RG_E: {stats['paired_F_spikes']}/"
+                  f"{stats['RG_F_spikes']}, including {late} from 50 ms into completed swings")
     with hdf5.File(stem + '.hdf5', 'w') as output:
         _treadmill_recording_attrs(output, treadmill)
-        output.attrs['completed_paw_swings_json'] = swing_json
+        output.attrs.update(diagnostics)
         for name, values in treadmill.history.items():
             output.create_dataset(name, data=np.asarray(values), compression='gzip')
     if archive is not None:
-        archive['mechanics'].attrs['completed_paw_swings_json'] = swing_json
+        archive['mechanics'].attrs.update(diagnostics)
+    durations = [e['duration_ms'] for e in unsupported]
+    print(f'Both legs unloaded: {len(durations)} intervals, {sum(durations):.2f} ms total, '
+          f'{max(durations, default=0.):.2f} ms longest')
     order = ''.join(event['side'] for event in swings)
     print(f'Completed paw swings (>=1 mm for >=30 ms): L={order.count("L")}, '
           f'R={order.count("R")}, order={order or "none"}')
     supported = ''.join(event['side'] for event in swings if event['opposite_contact_fraction'] >= .5)
     print(f'Swings with opposite paw in contact for >=50%: L={supported.count("L")}, '
           f'R={supported.count("R")}, order={supported or "none"}')
+    for side in ('L', 'R'):
+        events = [e for e in swings if e['side'] == side]
+        if events:
+            metrics = []
+            for key, label, scale in (('liftoff_ankle_deg', 'angle (deg)', 1.),
+                                      ('liftoff_ankle_muscle_torque_Nm', 'muscle (mN m)', 1000.),
+                                      ('liftoff_ankle_spring_torque_Nm', 'spring (mN m)', 1000.)):
+                if key in events[0]:
+                    metrics.append(f'{label}={scale * np.median([e[key] for e in events]):.2f}')
+            if metrics:
+                print(f'{side} ankle at liftoff, median over {len(events)} swings: ' + ', '.join(metrics))
     if 'L_paw_forward_position_mm' in treadmill.history:
         midpoint = (treadmill.history['time_ms'][0] + treadmill.history['time_ms'][-1]) / 2
         forward_supported = ''.join(event['side'] for event in swings
@@ -169,10 +287,10 @@ def save_treadmill_recordings(treadmill, version, archive=None):
                                     and event['opposite_contact_fraction'] >= .5)
         print(f'Forward supported swings in second half: L={forward_supported.count("L")}, '
               f'R={forward_supported.count("R")}, order={forward_supported or "none"}')
-    plot_treadmill_history(treadmill.history, stem + '.png')
+    plot_treadmill_history(treadmill.history, stem + '.png', swings=swings)
 
 
-def plot_treadmill_history(history, path, title='Supported hindlimbs · force-driven treadmill'):
+def plot_treadmill_history(history, path, title='Supported hindlimbs · force-driven treadmill', swings=None):
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
 
@@ -180,19 +298,32 @@ def plot_treadmill_history(history, path, title='Supported hindlimbs · force-dr
     has_feedback = 'L_CUT_rate_Hz' in history or receptor_current
     has_pelvis = 'pelvis_vertical_displacement_mm' in history
     has_paw_position = 'L_paw_forward_position_mm' in history
-    paw_row = 4 + has_feedback
+    has_torques = 'L_ankle_spring_torque_Nm' in history
+    paw_row = 4 + has_feedback + has_torques
     rows = paw_row + has_paw_position + has_pelvis
     figure = Figure(figsize=(12, 2.2 * rows), constrained_layout=True)
     FigureCanvasAgg(figure)
     axes = figure.subplots(rows, 2, sharex=True)
     t = np.asarray(history['time_ms']) / 1000
+    for interval in unsupported_intervals(history):
+        for ax in axes[3]:
+            ax.axvspan(interval['start_ms'] / 1000, interval['end_ms'] / 1000, color='tab:red', alpha=.18)
     for row in range(paw_row + has_paw_position):
         axes[row, 1].sharey(axes[row, 0])
     for col, (side, label) in enumerate((('L', 'Left'), ('R', 'Right'))):
+        events = (completed_paw_swings(history, side) if swings is None
+                  else [e for e in swings if e['side'] == side])
         for row, joint in enumerate(('hip', 'knee', 'ankle')):
             ax = axes[row, col]
-            ax.plot(t, np.degrees(history[f'{side}_{joint}_angle_rad']), color='black', lw=1.2)
-            ax.set_title(f'{label} {joint}', loc='left')
+            interior = joint == 'ankle' and f'{side}_ankle_interior_rad' in history
+            key = f'{side}_ankle_interior_rad' if interior else f'{side}_{joint}_angle_rad'
+            ax.plot(t, np.degrees(history[key]), color='black', lw=1.2)
+            if interior and events:
+                ax.scatter([e['liftoff_ms'] / 1000 for e in events], [e['liftoff_ankle_deg'] for e in events],
+                           s=18, color='tab:green', zorder=3, label='Liftoff')
+                ax.legend(loc='upper right', fontsize=8)
+            convention = 'knee–ankle–toe base' if interior else 'MuJoCo'
+            ax.set_title(f'{label} {joint} ({convention})', loc='left')
             ax.set_ylabel('Angle (deg)')
             force_ax = ax.twinx()
             for phase, color in (('E', 'tab:blue'), ('F', 'tab:orange')):
@@ -202,6 +333,8 @@ def plot_treadmill_history(history, path, title='Supported hindlimbs · force-dr
             ax.grid(alpha=.18)
         contact_ax = axes[3, col]
         contact_ax.plot(t, history[f'{side}_contact_N'], color='tab:green', label='Whole paw')
+        if f'{side}_shank_contact_N' in history and np.max(history[f'{side}_shank_contact_N']) > .001:
+            contact_ax.plot(t, history[f'{side}_shank_contact_N'], color='tab:red', label='Shank')
         if f'{side}_toe_contact_N' in history:
             contact_ax.plot(t, history[f'{side}_toe_contact_N'], color='tab:brown', label='Toe')
             contact_ax.legend(loc='upper right', fontsize=8)
@@ -215,13 +348,28 @@ def plot_treadmill_history(history, path, title='Supported hindlimbs · force-dr
                 sens += [('Ia_E', 'Ia E', 'tab:purple'), ('Ia_F', 'Ia F', 'tab:red')]
                 if f'{side}_Ia_hip_F_current_nA' in history:
                     sens.append(('Ia_hip_F', 'Hip flexor Ia', 'black'))
+                if f'{side}_Ia_hip_E_current_nA' in history:
+                    sens.append(('Ia_hip_E', 'Hip extensor Ia', 'tab:cyan'))
                 if f'{side}_In_load_F_current_nA' in history:
                     sens.append(('In_load_F', 'Flexor load inhibition', 'tab:brown'))
+                if f'{side}_In_support_F_current_nA' in history:
+                    sens.append(('In_support_F', 'Partial support', 'tab:pink'))
             for name, label, color in sens:
                 axes[4, col].plot(t, history[f'{side}_{name}_{suffix}'], label=label, color=color)
             axes[4, col].set_ylabel('Receptor current (nA)' if receptor_current else 'Input rate (Hz)')
-            axes[4, col].legend(loc='upper right', fontsize=8)
+            axes[4, col].legend(loc='upper right', fontsize=8, ncol=2)
             axes[4, col].grid(alpha=.18)
+        if has_torques:
+            ax = axes[paw_row - 1, col]
+            for component, color in (('muscle', 'tab:blue'), ('spring', 'tab:orange')):
+                values = np.asarray(history[f'{side}_ankle_{component}_torque_Nm'])
+                ax.plot(t, 1000 * values, lw=1, color=color, label=component.capitalize())
+            for event in events:
+                ax.axvline(event['liftoff_ms'] / 1000, lw=.7, color='tab:green', alpha=.6)
+            ax.axhline(0., color='black', lw=.5)
+            ax.set_ylabel('Ankle torque (mN m)')
+            ax.legend(loc='upper right', fontsize=8)
+            ax.grid(alpha=.18)
         if has_paw_position:
             ax = axes[paw_row, col]
             ax.plot(t, history[f'{side}_paw_forward_position_mm'], color='tab:blue', label='Forward position')

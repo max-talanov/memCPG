@@ -117,13 +117,22 @@ NEURAL_CUT_RG_SCALE = .025
 NEURAL_IB_RG_SCALE = .003
 NEURAL_IB_MN_SCALE = .02
 NEURAL_RG_INHIB_WEIGHT = .035
-KNEE_EXTENSOR_INHIBITION_US = .06
+# Additional conductance per target, independent of the fast reciprocal synapses.
+SLOW_INE_RG_F_INHIBITION = {
+    'total_uS': .009, 'rise_ms': 1., 'decay_ms': 10.,
+    'delay_ms': 1., 'reversal_mV': -75.,
+}
+KNEE_EXTENSOR_INHIBITION_US = .09  # summed slow InF -> PF_knee_E conductance per target
 KNEE_EXTENSOR_INHIBITION_RISE_MS = 1.
 KNEE_EXTENSOR_INHIBITION_DECAY_MS = 12.
 KNEE_EXTENSOR_INHIBITION_DELAY_MS = 1.
 KNEE_EXTENSOR_INHIBITION_REVERSAL_MV = -80.
 FLEXOR_LOAD_INHIBITION = {
     'total_uS': .02, 'rise_ms': .8, 'decay_ms': 6.,
+    'delay_ms': 1., 'reversal_mV': -75.,
+}
+PARTIAL_SUPPORT_INHIBITION = {
+    'total_uS': .02, 'rise_ms': .8, 'decay_ms': 8.,
     'delay_ms': 1., 'reversal_mV': -75.,
 }
 LIVE_CUT = STEP_INPUTS in {'feedback', 'feedback-cut', 'neural'}
@@ -184,6 +193,12 @@ for name, value in (('CPG_TONIC_NA', NEURAL_TONIC_NA), ('CPG_HIP_IA_SCALE', HIP_
         raise ValueError(f'{name} must be finite and non-negative')
 HIP_IA_RG_WEIGHT = .006
 HIP_IA_KNEE_PF_WEIGHT = .004
+HIP_E_IA_STRETCH_RANGE = (.06, .09)
+HIP_E_IA_INTERNEURON_WEIGHT = .006
+HIP_E_FLEXOR_INHIBITION = {
+    'total_uS': .03, 'rise_ms': .8, 'decay_ms': 10.,
+    'delay_ms': 1., 'reversal_mV': -75.,
+}
 FLEXOR_NAP_GBAR = .003
 FLEXOR_TONIC_RATIO = .70
 
