@@ -1,6 +1,6 @@
 <mujoco model="dual_rat_hindlimb_validation">
-    <!-- Preserve the memCPG hindlimb mass after removing the reference rig. -->
-    <compiler angle="radian" coordinate="local" settotalmass="0.15236737669024789"/>
+    <!-- Body-free trunk: total mass scaled down, each pelvis shell is 5 g -->
+    <compiler angle="radian" coordinate="local" settotalmass="0.1716"/>
     <option timestep="0.002" gravity="0 0 -9.81" iterations="50" solver="Newton" cone="elliptic"/>
 
     <visual>
@@ -23,7 +23,7 @@
     </asset>
 
     <default>
-        <geom condim="3" friction="1.2 0.01 0.0002" solref="0.004 1" solimp="0.92 0.96 0.001" contype="0" conaffinity="0"/>
+        <geom condim="3" friction="1.2 0.01 0.0002" solref="0.05 1" solimp="0.9 0.95 0.001" contype="0" conaffinity="0"/>
         <joint damping="0.001" armature="0.0001"/>
     </default>
 
@@ -35,26 +35,31 @@
         <!-- ============================================================ -->
         <geom name="treadmill" type="plane" size="0.6 0.6 0.05" pos="0 0 0"
               material="grid_mat"
-              surfacevel="-0.3 0 0 0 0 0"
+              surfacevel="-0.2 0 0 0 0 0"
               contype="1" conaffinity="1"
               condim="3" friction="1.2 0.01 0.0002"
-              solref="0.02 1" solimp="0.9 0.95 0.001"/>
+              solref="0.1 1" solimp="0.9 0.95 0.001"/>
 
         <!-- ============================================================ -->
         <!--                      CONTROLLED HINDLIMB L                   -->
         <!-- ============================================================ -->
-        <body name="pelvis_m_L" pos="0 0.050 0.075" mocap="true">
+        <body name="pelvis_m_L" pos="0 0.050 0.0743">
+            <!-- dynamic trunk within the target excursion; z preloaded to the mean target height -->
+            <joint name="pelvis_x_m_L" type="slide" axis="1 0 0" range="-0.022 0.022" stiffness="50" damping="0.18" springref="0"/>
+            <joint name="pelvis_y_m_L" type="slide" axis="0 1 0" range="-0.022 0.022" stiffness="50" damping="0.18" springref="0"/>
+            <joint name="pelvis_z_m_L" type="slide" axis="0 0 1" range="-0.024 0.017" stiffness="500" damping="0.20" springref="0.00145"/>
+            <inertial pos="0 0 0" mass="0.005" diaginertia="1e-6 1e-6 1e-6"/>
             <geom name="pelvis_m_geom_L" type="capsule" fromto="-0.015 0 0 0.015 0 0" size="0.010" rgba="0.35 0.35 0.4 1"/>
             <body name="thigh_m_L" pos="0 0 0">
-                <joint name="hip_m_L" type="hinge" axis="0 1 0" range="-1.8 1.4" damping="0.003"/>
+                <joint name="hip_m_L" type="hinge" axis="0 1 0" range="-1.8 1.4" stiffness="0.052" springref="-0.70" damping="0.004"/>
                 <geom name="thigh_m_geom_L" type="capsule" fromto="0 0 0 0.012 0 -0.032" size="0.0075" material="bone_mat_m"/>
                 <body name="shank_m_L" pos="0.012 0 -0.032">
-                    <joint name="knee_m_L" type="hinge" axis="0 1 0" range="-1.6 1.8" damping="0.003"/>
+                    <joint name="knee_m_L" type="hinge" axis="0 1 0" range="-1.6 1.8" stiffness="0.02" springref="-0.25" damping="0.003"/>
                     <geom name="shank_m_geom_L" type="capsule" fromto="0 0 0 -0.028 0 -0.024" size="0.006" material="bone_mat_m"/>
                     <site name="sol_origin_m_L" pos="-0.026 0.007 -0.012" size="0.0012" material="muscle_sol"/>
                     <site name="ta_origin_m_L" pos="-0.020 -0.007 -0.014" size="0.0012" material="muscle_ta"/>
                     <body name="foot_m_L" pos="-0.028 0 -0.024">
-                        <joint name="ankle_m_L" type="hinge" axis="0 1 0" range="-0.25 2.00" stiffness="0.02" springref="0.65" damping="0.001" frictionloss="0.0005" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001"/>
+                        <joint name="ankle_m_L" type="hinge" axis="0 1 0" range="-0.25 2.00" stiffness="0.02" springref="1.10" damping="0.001" frictionloss="0.0005" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001"/>
                         <geom name="foot_m_geom_L" type="capsule" fromto="-0.008 0 0.004 0.022 0 -0.004" size="0.0045" rgba="0.85 0.45 0.25 1" contype="2" conaffinity="1"/>
                         <site name="sol_insert_m_L" pos="-0.006 0.007 -0.0045" size="0.0012" material="muscle_sol"/>
                         <site name="ta_insert_m_L" pos="0.012 -0.007 0.004" size="0.0012" material="muscle_ta"/>
@@ -67,7 +72,7 @@
                         <site name="rct_fore_0_L" pos=" 0.016  0.002 -0.0045" size="0.0015" material="rct_fore_mat"/>
                         <site name="rct_fore_1_L" pos=" 0.016 -0.002 -0.0045" size="0.0015" material="rct_fore_mat"/>
                         <body name="toe_m_L" pos="0.022 0 -0.004">
-                            <joint name="toe_m_jnt_L" type="hinge" axis="0 1 0" range="-0.3 0.8" damping="0.001"/>
+                            <joint name="toe_m_jnt_L" type="hinge" axis="0 1 0" range="-0.3 0.8" stiffness="0.08" springref="0.0" damping="0.001"/>
                             <geom name="toe_m_geom_L" type="capsule" fromto="0 0 0 0.012 0 -0.002" size="0.0035" rgba="0.8 0.4 0.2 1" contype="2" conaffinity="1"/>
                             <site name="toe_tip_m_L" pos="0.012 0 -0.002" size="0.002" rgba="1 0.5 0 0.6"/>
                             <site name="rct_toe_0_L" pos="0.008 0 -0.003" size="0.0015" material="rct_toe_mat"/>
@@ -80,18 +85,23 @@
         <!-- ============================================================ -->
         <!--                      CONTROLLED HINDLIMB R                   -->
         <!-- ============================================================ -->
-        <body name="pelvis_m_R" pos="0 -0.050 0.075" mocap="true">
+        <body name="pelvis_m_R" pos="0 -0.050 0.0743">
+            <!-- dynamic trunk within the target excursion; z preloaded to the mean target height -->
+            <joint name="pelvis_x_m_R" type="slide" axis="1 0 0" range="-0.022 0.022" stiffness="50" damping="0.18" springref="0"/>
+            <joint name="pelvis_y_m_R" type="slide" axis="0 1 0" range="-0.022 0.022" stiffness="50" damping="0.18" springref="0"/>
+            <joint name="pelvis_z_m_R" type="slide" axis="0 0 1" range="-0.024 0.017" stiffness="500" damping="0.20" springref="0.00145"/>
+            <inertial pos="0 0 0" mass="0.005" diaginertia="1e-6 1e-6 1e-6"/>
             <geom name="pelvis_m_geom_R" type="capsule" fromto="-0.015 0 0 0.015 0 0" size="0.010" rgba="0.35 0.35 0.4 1"/>
             <body name="thigh_m_R" pos="0 0 0">
-                <joint name="hip_m_R" type="hinge" axis="0 1 0" range="-1.8 1.4" damping="0.003"/>
+                <joint name="hip_m_R" type="hinge" axis="0 1 0" range="-1.8 1.4" stiffness="0.052" springref="-0.70" damping="0.004"/>
                 <geom name="thigh_m_geom_R" type="capsule" fromto="0 0 0 0.012 0 -0.032" size="0.0075" material="bone_mat_m"/>
                 <body name="shank_m_R" pos="0.012 0 -0.032">
-                    <joint name="knee_m_R" type="hinge" axis="0 1 0" range="-1.6 1.8" damping="0.003"/>
+                    <joint name="knee_m_R" type="hinge" axis="0 1 0" range="-1.6 1.8" stiffness="0.02" springref="-0.25" damping="0.003"/>
                     <geom name="shank_m_geom_R" type="capsule" fromto="0 0 0 -0.028 0 -0.024" size="0.006" material="bone_mat_m"/>
                     <site name="sol_origin_m_R" pos="-0.026 -0.007 -0.012" size="0.0012" material="muscle_sol"/>
                     <site name="ta_origin_m_R" pos="-0.020 0.007 -0.014" size="0.0012" material="muscle_ta"/>
                     <body name="foot_m_R" pos="-0.028 0 -0.024">
-                        <joint name="ankle_m_R" type="hinge" axis="0 1 0" range="-0.25 2.00" stiffness="0.02" springref="0.65" damping="0.001" frictionloss="0.0005" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001"/>
+                        <joint name="ankle_m_R" type="hinge" axis="0 1 0" range="-0.25 2.00" stiffness="0.02" springref="1.10" damping="0.001" frictionloss="0.0005" solreflimit="0.004 1" solimplimit="0.95 0.99 0.001"/>
                         <geom name="foot_m_geom_R" type="capsule" fromto="-0.008 0 0.004 0.022 0 -0.004" size="0.0045" rgba="0.85 0.45 0.25 1" contype="2" conaffinity="1"/>
                         <site name="sol_insert_m_R" pos="-0.006 -0.007 -0.0045" size="0.0012" material="muscle_sol"/>
                         <site name="ta_insert_m_R" pos="0.012 0.007 0.004" size="0.0012" material="muscle_ta"/>
@@ -104,7 +114,7 @@
                         <site name="rct_fore_0_R" pos=" 0.016 -0.002 -0.0045" size="0.0015" material="rct_fore_mat"/>
                         <site name="rct_fore_1_R" pos=" 0.016  0.002 -0.0045" size="0.0015" material="rct_fore_mat"/>
                         <body name="toe_m_R" pos="0.022 0 -0.004">
-                            <joint name="toe_m_jnt_R" type="hinge" axis="0 1 0" range="-0.3 0.8" damping="0.001"/>
+                            <joint name="toe_m_jnt_R" type="hinge" axis="0 1 0" range="-0.3 0.8" stiffness="0.08" springref="0.0" damping="0.001"/>
                             <geom name="toe_m_geom_R" type="capsule" fromto="0 0 0 0.012 0 -0.002" size="0.0035" rgba="0.8 0.4 0.2 1" contype="2" conaffinity="1"/>
                             <site name="toe_tip_m_R" pos="0.012 0 -0.002" size="0.002" rgba="1 0.5 0 0.6"/>
                             <site name="rct_toe_0_R" pos="0.008 0 -0.003" size="0.0015" material="rct_toe_mat"/>
@@ -147,6 +157,32 @@
             <site site="ta_origin_m_R"/>
             <site site="ta_insert_m_R"/>
         </spatial>
+        <fixed name="hip_e_tendon_m_L">
+            <joint joint="hip_m_L" coef="-0.004"/>
+        </fixed>
+        <fixed name="hip_f_tendon_m_L">
+            <joint joint="hip_m_L" coef="0.0045"/>
+        </fixed>
+        <fixed name="knee_e_tendon_m_L">
+            <joint joint="knee_m_L" coef="0.003"/>
+        </fixed>
+        <fixed name="knee_f_tendon_m_L">
+            <joint joint="knee_m_L" coef="-0.0125"/>
+            <joint joint="hip_m_L" coef="-0.0025"/>
+        </fixed>
+        <fixed name="hip_e_tendon_m_R">
+            <joint joint="hip_m_R" coef="-0.004"/>
+        </fixed>
+        <fixed name="hip_f_tendon_m_R">
+            <joint joint="hip_m_R" coef="0.0045"/>
+        </fixed>
+        <fixed name="knee_e_tendon_m_R">
+            <joint joint="knee_m_R" coef="0.003"/>
+        </fixed>
+        <fixed name="knee_f_tendon_m_R">
+            <joint joint="knee_m_R" coef="-0.0125"/>
+            <joint joint="hip_m_R" coef="-0.0025"/>
+        </fixed>
     </tendon>
 
     <actuator>
@@ -159,9 +195,22 @@
                 lengthrange="0.0005 0.0248" force="5.6" scale="200"
                 lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
                 timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-10 10"/>
-        <position name="hip_m_ctrl_L" joint="hip_m_L" kp="1.0" kv="0.02" ctrlrange="-1.8 1.4"/>
-        <position name="knee_m_ctrl_L" joint="knee_m_L" kp="1.0" kv="0.02" ctrlrange="-1.6 1.8"/>
-        <position name="toe_m_ctrl_L" joint="toe_m_jnt_L" kp="2.0" kv="0.02" ctrlrange="-0.3 0.8"/>
+        <muscle name="hip_e_m_L" tendon="hip_e_tendon_m_L"
+                lengthrange="-0.007 0.009" force="8.0" scale="200"
+                lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
+                timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-16 16"/>
+        <muscle name="hip_f_m_L" tendon="hip_f_tendon_m_L"
+                lengthrange="-0.010 0.008" force="8.0" scale="200"
+                lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
+                timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-16 16"/>
+        <muscle name="knee_e_m_L" tendon="knee_e_tendon_m_L"
+                lengthrange="-0.006 0.007" force="15.7" scale="200"
+                lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
+                timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-31.4 31.4"/>
+        <muscle name="knee_f_m_L" tendon="knee_f_tendon_m_L"
+                lengthrange="-0.028 0.027" force="3.1" scale="200"
+                lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
+                timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-6.2 6.2"/>
 
         <!-- Controlled leg R muscles + non-ankle joint servos -->
         <muscle name="sol_m_R" tendon="sol_tendon_m_R"
@@ -172,9 +221,22 @@
                 lengthrange="0.0005 0.0248" force="5.6" scale="200"
                 lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
                 timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-10 10"/>
-        <position name="hip_m_ctrl_R" joint="hip_m_R" kp="1.0" kv="0.02" ctrlrange="-1.8 1.4"/>
-        <position name="knee_m_ctrl_R" joint="knee_m_R" kp="1.0" kv="0.02" ctrlrange="-1.6 1.8"/>
-        <position name="toe_m_ctrl_R" joint="toe_m_jnt_R" kp="2.0" kv="0.02" ctrlrange="-0.3 0.8"/>
+        <muscle name="hip_e_m_R" tendon="hip_e_tendon_m_R"
+                lengthrange="-0.007 0.009" force="8.0" scale="200"
+                lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
+                timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-16 16"/>
+        <muscle name="hip_f_m_R" tendon="hip_f_tendon_m_R"
+                lengthrange="-0.010 0.008" force="8.0" scale="200"
+                lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
+                timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-16 16"/>
+        <muscle name="knee_e_m_R" tendon="knee_e_tendon_m_R"
+                lengthrange="-0.006 0.007" force="15.7" scale="200"
+                lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
+                timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-31.4 31.4"/>
+        <muscle name="knee_f_m_R" tendon="knee_f_tendon_m_R"
+                lengthrange="-0.028 0.027" force="3.1" scale="200"
+                lmin="0.5" lmax="1.6" vmax="10" fpmax="0.5" fvmax="1.2"
+                timeconst="0.010 0.010" ctrlrange="0 1" forcerange="-6.2 6.2"/>
 
         <!-- REMOVED: target-leg servos (the target limb is no longer in the scene). -->
     </actuator>

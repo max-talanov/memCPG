@@ -19,10 +19,12 @@ PEAK_FORCE_N = {'ankle_E': 3.5, 'ankle_F': 5.6, 'hip_E': 4., 'hip_F': 15.7,
                 'knee_E': 4., 'knee_F': 3.1}
 # Initial kinetics calibrated on short replays of the recorded muscle voltage and length.
 NEURAL_ACTIVATION_KINETICS = {
+    'hip_E': {'release_decay_ms': 25., 'am_rise_scale': 1., 'am_fall_scale': .85},
+    'hip_F': {'release_decay_ms': 25., 'am_rise_scale': .90, 'am_fall_scale': .95},
     'ankle_E': {'release_decay_ms': 9., 'am_rise_scale': .85, 'am_fall_scale': .40},
     'ankle_F': {'release_decay_ms': 25., 'am_rise_scale': .27, 'am_fall_scale': .75},
-    'knee_E': {'release_decay_ms': 17., 'am_rise_scale': .85, 'am_fall_scale': .58},
-    'knee_F': {'release_decay_ms': 25., 'am_rise_scale': .50, 'am_fall_scale': .75},
+    'knee_E': {'release_decay_ms': 17., 'am_rise_scale': .70, 'am_fall_scale': .58},
+    'knee_F': {'release_decay_ms': 25., 'am_rise_scale': .50, 'am_fall_scale': .70},
 }
 # Representative path and optimal fibre lengths (mm). The longer fibres of
 # the proximal flexors accommodate the excursion from their moment arms.
@@ -37,6 +39,24 @@ KNEE_PASSIVE_STIFFNESS_NM_PER_RAD = .008
 KNEE_PASSIVE_REFERENCE_RAD = .10
 TOE_RANGE_RAD = (-.8, .3)
 MAX_PHYSICS_DT_MS = .25
+TOE_COMPLIANCE = dict(range='-1.0 0.8', stiffness='0.011', damping='0.0005', armature='0.00001')
+PELVIS_LINKS = {'x': (40., .32, .004), 'z': (100., .8, 0.)}
+
+
+def _couple_pelvis_and_toes(root):
+    for side in SIDES:
+        root.find(f".//joint[@name='toe_m_jnt_{side}']").attrib.update(TOE_COMPLIANCE)
+    for axis, (stiffness, damping, travel) in PELVIS_LINKS.items():
+        link = ET.SubElement(root.find('tendon'), 'fixed', name=f'pelvis_link_{axis}',
+                             stiffness=str(stiffness), damping=str(damping),
+                             springlength=f'{-travel} {travel}' if travel else '0')
+        for side, sign in zip(SIDES, ('1', '-1')):
+            ET.SubElement(link, 'joint', joint=f'pelvis_{axis}_m_{side}', coef=sign)
+
+RIG_FORCE_SCALE = {'ankle_E': .75, 'ankle_F': 1., 'hip_E': 1., 'hip_F': 1.25,
+                   'knee_E': .47, 'knee_F': 1.25}
+RIG_HINGE_SCALE = {'armature': .20, 'damping': .30, 'stiffness': .65}
+RIG_CONTACT_S = .012
 NEUTRAL_ANGLES = dict(zip(JOINTS, (-.25, .65, .65)))
 LEADING_ANGLE_OFFSETS = dict(zip(JOINTS, (-.08, .20, -.06)))
 REST_FIBRE_FRACTION = .6
@@ -153,29 +173,24 @@ def make_force_scene(xml, controlled_mass_kg, exchange_ms, belt_mps):
 
 
 class TreadmillBody:
-    def __init__(self, path, exchange_ms, belt_mps, leading_side='none', cut_fields=0):
+    def __init__(self, path, exchange_ms, belt_mps, leading_side='none', cut_fields=0, *, balance=False, paw_pelvis=False):
         import mujoco
 
         self.mj = mujoco
         source = path.read_bytes()
+        self.physics_substeps = max(1, math.ceil(exchange_ms / MAX_PHYSICS_DT_MS))
+        self.dynamic_pelvis = ET.fromstring(source).find(".//joint[@name='pelvis_z_m_L']") is not None
+        if self.dynamic_pelvis:
+            self._init_rig(source, path, exchange_ms, belt_mps, leading_side, cut_fields, balance, paw_pelvis)
+            return
+        # Older mocap scenes still need the shared vertical support.
         original = mujoco.MjModel.from_xml_string(source.decode())
         controlled_mass = self._controlled_mass(original)
-        self.physics_substeps = max(1, math.ceil(exchange_ms / MAX_PHYSICS_DT_MS))
         physics_dt_ms = exchange_ms / self.physics_substeps
         scene = make_force_scene(source, controlled_mass, physics_dt_ms, belt_mps)
         self.model = model = mujoco.MjModel.from_xml_string(scene)
         self.data = data = mujoco.MjData(model)
-        self.pairs = [(side, group) for side in SIDES for group in GROUPS]
-        self.names = [f'{side}_{group}' for side, group in self.pairs]
-        self.motor_ids = [model.actuator(f'tension_{group}_{side}').id for side, group in self.pairs]
-        self.tendon_ids = [int(model.actuator_trnid[i, 0]) for i in self.motor_ids]
-        self.joint_ids = {side: {joint: model.joint(f'{joint}_m_{side}').id for joint in JOINTS}
-                          for side in SIDES}
-        self.belt_id = model.geom('treadmill').id
-        self.paw_geoms = {side: {model.geom(f'{part}_m_geom_{side}').id for part in ('foot', 'toe')}
-                          for side in SIDES}
-        self.paw_side = {geom: side for side, geoms in self.paw_geoms.items() for geom in geoms}
-        self.shank_geoms = {s: model.geom(f'shank_m_geom_{s}').id for s in SIDES}
+        self._bind_rig()
         self.pelvis_support_id = model.actuator(PELVIS_SUPPORT_ACTUATOR).id
         pelvis_joint = model.joint(PELVIS_JOINT).id
         self.pelvis_qpos = int(model.jnt_qposadr[pelvis_joint])
@@ -240,20 +255,7 @@ class TreadmillBody:
         self.data = data = mujoco.MjData(model)
         data.qpos[:] = standing_qpos
         mujoco.mj_forward(model, data)
-        self.cut_fields = cut_fields
-        self.cut_layout = {}
-        if cut_fields:
-            for side in SIDES:
-                geoms = np.array([model.geom(f'{part}_m_geom_{side}').id for part in ('foot', 'toe')])
-                lengths = 2 * model.geom_size[geoms, 1]
-                width = lengths.sum() / cut_fields
-                distances = (np.arange(cut_fields) + .5) * width
-                part = (distances >= lengths[0]).astype(int)
-                offsets = distances - part * lengths[0] - lengths[part] / 2
-                axes = data.geom_xmat[geoms].reshape(-1, 3, 3)[:, :, 2]
-                forward = data.xmat[model.geom_bodyid[geoms]].reshape(-1, 3, 3)[:, :, 0]
-                signs = np.sign(np.sum(axes * forward, axis=1))
-                self.cut_layout[side] = geoms[part], offsets * signs[part], width
+        self._configure_cut(cut_fields)
         reference_paths_mm = np.array([ANKLE_PATH_LENGTHS_MM.get(group, 25.) for _, group in self.pairs])
         rest_fibres = REST_FIBRE_FRACTION * reference_paths_mm
         reference_tendon_lengths = neutral_tendon_lengths.copy()
@@ -325,6 +327,159 @@ class TreadmillBody:
             'reference_path_length_mm': reference_paths_mm.tolist(),
             'reference_fibre_length_mm': rest_fibres.tolist(),
             'tendon_slack_length_mm': (reference_paths_mm - rest_fibres).tolist(),
+            'initial_path_length_mm': self.lengths_mm().tolist(),
+        }
+
+    def _bind_rig(self):
+        model = self.model
+        self.pairs = [(side, group) for side in SIDES for group in GROUPS]
+        self.names = [f'{side}_{group}' for side, group in self.pairs]
+        self.motor_ids = [model.actuator(f'tension_{group}_{side}').id for side, group in self.pairs]
+        self.tendon_ids = [int(model.actuator_trnid[i, 0]) for i in self.motor_ids]
+        self.joint_ids = {side: {joint: model.joint(f'{joint}_m_{side}').id for joint in JOINTS}
+                          for side in SIDES}
+        self.belt_id = model.geom('treadmill').id
+        self.paw_geoms = {side: {model.geom(f'{part}_m_geom_{side}').id for part in ('foot', 'toe')}
+                          for side in SIDES}
+        self.paw_side = {geom: side for side, geoms in self.paw_geoms.items() for geom in geoms}
+        self.shank_geoms = {s: model.geom(f'shank_m_geom_{s}').id for s in SIDES}
+
+    def _configure_cut(self, cut_fields):
+        model, data = self.model, self.data
+        self.cut_fields = cut_fields
+        self.cut_layout = {}
+        if cut_fields:
+            for side in SIDES:
+                geoms = np.array([model.geom(f'{part}_m_geom_{side}').id for part in ('foot', 'toe')])
+                lengths = 2 * model.geom_size[geoms, 1]
+                width = lengths.sum() / cut_fields
+                distances = (np.arange(cut_fields) + .5) * width
+                part = (distances >= lengths[0]).astype(int)
+                offsets = distances - part * lengths[0] - lengths[part] / 2
+                axes = data.geom_xmat[geoms].reshape(-1, 3, 3)[:, :, 2]
+                forward = data.xmat[model.geom_bodyid[geoms]].reshape(-1, 3, 3)[:, :, 0]
+                signs = np.sign(np.sum(axes * forward, axis=1))
+                self.cut_layout[side] = geoms[part], offsets * signs[part], width
+
+    def _init_rig(self, source, path, exchange_ms, belt_mps, leading_side, cut_fields, balance, paw_pelvis):
+        root = ET.fromstring(source)
+        if paw_pelvis:
+            _couple_pelvis_and_toes(root)
+        actuators = root.find('actuator')
+        peak = {}
+        ankle_paths = {}
+        for side in SIDES:
+            for group in GROUPS:
+                stem = {'ankle_E': 'sol', 'ankle_F': 'ta'}.get(group, group.lower())
+                muscle = actuators.find(f"muscle[@name='{stem}_m_{side}']")
+                force = float(muscle.attrib['force'])
+                if peak.setdefault(group, force) != force:
+                    raise ValueError(f'Expected symmetric peak force for {group}')
+                if group.startswith('ankle'):
+                    lo, hi = np.fromstring(muscle.attrib['lengthrange'], sep=' ')
+                    lmin, lmax = float(muscle.attrib['lmin']), float(muscle.attrib['lmax'])
+                    optimal = (hi - lo) / (lmax - lmin)
+                    ankle_paths[group, side] = optimal, lo + (1 - lmin) * optimal
+                ET.SubElement(actuators, 'motor', name=f'tension_{group}_{side}',
+                              tendon=muscle.attrib['tendon'], forcerange=muscle.attrib['forcerange'])
+                actuators.remove(muscle)
+        self.model = model = self.mj.MjModel.from_xml_string(ET.tostring(root, encoding='unicode'))
+        self.data = data = self.mj.MjData(model)
+        self._bind_rig()
+        model.opt.timestep = exchange_ms * .001 / self.physics_substeps
+        model.geom_surfacevel[self.belt_id, 0] = -belt_mps
+
+        xml_peak = peak.copy()
+        if balance:
+            peak = {g: force * RIG_FORCE_SCALE[g] for g, force in xml_peak.items()}
+            for joints in self.joint_ids.values():
+                for joint in joints.values():
+                    dof = model.jnt_dofadr[joint]
+                    model.dof_armature[dof] *= RIG_HINGE_SCALE['armature']
+                    model.dof_damping[dof] *= RIG_HINGE_SCALE['damping']
+                    model.jnt_stiffness[joint] *= RIG_HINGE_SCALE['stiffness']
+            model.geom_solref[[self.belt_id, *self.paw_side], 0] = RIG_CONTACT_S
+
+        lengths = (.03049, .03550, .02154)
+        for side in SIDES:
+            ratios = []
+            for part, length in zip(('shank', 'foot', 'toe'), lengths):
+                offset = model.body(f'{part}_m_{side}').pos
+                ratios.append(length / np.linalg.norm(offset))
+                offset *= ratios[-1]
+            for part, ratio in zip(('thigh', 'shank', 'foot', 'toe'), (*ratios, ratios[-1])):
+                body_id = model.body(f'{part}_m_{side}').id
+                geoms = model.geom_bodyid == body_id
+                model.geom_pos[geoms] *= ratio
+                model.geom_size[geoms] *= ratio
+                model.site_pos[model.site_bodyid == body_id] *= ratio
+        self.mj.mj_setConst(model, data)
+        self.mj.mj_resetData(model, data)
+        self.mj.mj_forward(model, data)
+        reference = data.ten_length[self.tendon_ids].copy()
+        paths = np.full(len(self.pairs), 25.)
+        fibres = paths * REST_FIBRE_FRACTION
+        for i, (side, group) in enumerate(self.pairs):
+            if (group, side) in ankle_paths:
+                optimal, reference[i] = ankle_paths[group, side]
+                fibres[i] = 1000 * optimal
+                paths[i] = fibres[i] + (1 - REST_FIBRE_FRACTION) * ANKLE_PATH_LENGTHS_MM[group]
+            elif group in PROXIMAL_FLEXOR_LENGTHS_MM:
+                paths[i], fibres[i] = PROXIMAL_FLEXOR_LENGTHS_MM[group]
+        self.path_offset_m = paths * .001 - reference
+        self.rest_fibres_mm = fibres
+        self.pelvis_ids = np.array([[model.joint(f'pelvis_{axis}_m_{s}').id for axis in 'xyz']
+                                    for s in SIDES])
+        self.pelvis_qpos = model.jnt_qposadr[self.pelvis_ids]
+        self.pelvis_dof = model.jnt_dofadr[self.pelvis_ids]
+        for side in SIDES:
+            for joint, angle in zip(JOINTS, (0., .10, .50)):
+                delta = LEADING_ANGLE_OFFSETS[joint] if side == leading_side else 0.
+                data.joint(f'{joint}_m_{side}').qpos[0] = angle + delta
+        self.mj.mj_forward(model, data)
+        self._configure_cut(cut_fields)
+        self.ankle_interior_offset = {}
+        for side, joints in self.joint_ids.items():
+            pivot = data.xanchor[joints['ankle']]
+            u = data.xanchor[joints['knee']] - pivot
+            v = data.joint(f'toe_m_jnt_{side}').xanchor - pivot
+            interior = math.atan2(u[2]*v[0] - u[0]*v[2], u @ v)
+            self.ankle_interior_offset[side] = interior - float(data.joint(f'ankle_m_{side}').qpos[0])
+        mass = float(model.body_mass.sum())
+        weight = -mass * float(model.opt.gravity[2])
+        support = float(data.qfrc_spring[self.pelvis_dof[:, 2]].sum())
+        if not 0 <= support < weight:
+            raise ValueError('Check pelvis spring preload against the total rig weight')
+        loads = dict.fromkeys(SIDES, 0.)
+        for side, _, _, normal in self._paw_contacts():
+            loads[side] += normal
+        self.metadata = {
+            'source_xml_sha256': hashlib.sha256(source).hexdigest(), 'source_xml': str(path),
+            'engine_version': self.mj.__version__, 'belt_mps': belt_mps, 'exchange_ms': exchange_ms,
+            'physics_dt_ms': model.opt.timestep * 1000, 'physics_substeps': self.physics_substeps,
+            'belt_height_m': float(data.geom_xpos[self.belt_id, 2]),
+            'rig_balance': balance, 'xml_peak_force_N': xml_peak,
+            'hinge_scale': RIG_HINGE_SCALE if balance else {},
+            'contact_solref_s': float(model.geom_solref[self.belt_id, 0]),
+            'paw_pelvis': paw_pelvis,
+            'pelvis_links': PELVIS_LINKS if paw_pelvis else {},
+            'toe_joint_override': TOE_COMPLIANCE if paw_pelvis else {},
+            'pelvis': ('elastically linked x/z slides' if paw_pelvis else 'independent xyz slides')
+                      + ' per side; vertical traces are means, support is summed',
+            'pelvis_support': {'body_weight_N': weight, 'initial_support_N': support,
+                               'nominal_paw_load_N': weight - support, 'initial_paw_load_N': loads},
+            'controlled_mass_kg': mass, 'leading_side': leading_side, 'segment_lengths_m': lengths,
+            'initial_angles_rad': {s: {j: float(data.joint(f'{j}_m_{s}').qpos[0]) for j in JOINTS}
+                                   for s in SIDES},
+            'initial_fibre_equilibrium': 'passive tendon and fibre force balance',
+            'muscle_groups': self.names, 'peak_force_N': peak,
+            'ankle_interior_offset_rad': self.ankle_interior_offset,
+            'ankle_limits_rad': {s: model.joint(f'ankle_m_{s}').range.tolist() for s in SIDES},
+            'ankle_interior_limits_rad': {
+                s: (model.joint(f'ankle_m_{s}').range + self.ankle_interior_offset[s]).tolist()
+                for s in SIDES},
+            'reference_path_length_mm': paths.tolist(), 'reference_fibre_length_mm': fibres.tolist(),
+            'tendon_slack_length_mm': (paths - fibres).tolist(),
             'initial_path_length_mm': self.lengths_mm().tolist(),
         }
 
@@ -415,16 +570,29 @@ class TreadmillBody:
             raise FloatingPointError('Non-finite MuJoCo joint state')
         return self.lengths_mm().tolist()
 
-    def sample(self, lengths, muscle_states, time_ms, passive_forces=None, activations=None):
+    def sample(self, lengths, muscle_states, time_ms, passive_forces=None, activations=None,
+               active_forces=None):
         model, data = self.model, self.data
-        elastic_support = data.actuator_force[self.pelvis_support_id]
-        damping_force = data.qfrc_passive[self.pelvis_dof]
-        row = {'time_ms': time_ms,
-               'pelvis_vertical_displacement_mm': 1000 * data.qpos[self.pelvis_qpos],
-               'pelvis_vertical_velocity_mm_s': 1000 * data.qvel[self.pelvis_dof],
-               'pelvis_support_N': elastic_support + damping_force,
-               'pelvis_elastic_support_N': elastic_support,
-               'pelvis_damping_force_N': damping_force}
+        row = {'time_ms': time_ms}
+        if self.dynamic_pelvis:
+            pos = data.qpos[self.pelvis_qpos]
+            vel = data.qvel[self.pelvis_dof]
+            for i, side in enumerate(SIDES):
+                for j, axis in enumerate('xyz'):
+                    row[f'{side}_pelvis_{axis}_mm'] = 1000 * pos[i, j]
+                    row[f'{side}_pelvis_{axis}_velocity_mm_s'] = 1000 * vel[i, j]
+            height, velocity = pos[:, 2].mean(), vel[:, 2].mean()
+            z = self.pelvis_dof[:, 2]
+            elastic_support = data.qfrc_spring[z].sum()
+            damping_force = data.qfrc_damper[z].sum()
+        else:
+            height, velocity = data.qpos[self.pelvis_qpos], data.qvel[self.pelvis_dof]
+            elastic_support = data.actuator_force[self.pelvis_support_id]
+            damping_force = data.qfrc_passive[self.pelvis_dof]
+        row.update(pelvis_vertical_displacement_mm=1000 * height,
+                   pelvis_vertical_velocity_mm_s=1000 * velocity,
+                   pelvis_support_N=elastic_support + damping_force,
+                   pelvis_elastic_support_N=elastic_support, pelvis_damping_force_N=damping_force)
         for side, joints in self.joint_ids.items():
             toe = model.joint(f'toe_m_jnt_{side}').id
             for joint, idx in (*joints.items(), ('toe', toe)):
@@ -434,6 +602,9 @@ class TreadmillBody:
                 row[f'{side}_{joint}_muscle_torque_Nm'] = data.qfrc_actuator[dof]
                 row[f'{side}_{joint}_passive_torque_Nm'] = data.qfrc_passive[dof]
                 row[f'{side}_{joint}_constraint_torque_Nm'] = data.qfrc_constraint[dof]
+                if joint == 'hip':
+                    row[f'{side}_hip_spring_torque_Nm'] = data.qfrc_spring[dof]
+                    row[f'{side}_hip_damper_torque_Nm'] = data.qfrc_damper[dof]
             row[f'{side}_ankle_interior_rad'] = row[f'{side}_ankle_angle_rad'] + self.ankle_interior_offset[side]
             row[f'{side}_ankle_spring_torque_Nm'] = data.qfrc_spring[model.jnt_dofadr[joints['ankle']]]
         geom_loads = defaultdict(float)
@@ -476,9 +647,21 @@ class TreadmillBody:
             row[f'{name}_fiber_stretch_fraction'] = fibre / self.rest_fibres_mm[index] - 1
             if passive_forces is not None:
                 row[f'{name}_passive_fiber_force_N'] = passive_forces[index]
+            if active_forces is not None:
+                row[f'{name}_active_fiber_force_N'] = active_forces[index]
             if activations is not None:
                 row[f'{name}_activation'] = activations[index]
         return row
+
+
+def active_fiber_force(cell):
+    seg = cell.muscle_unit(.5)
+    u = 1000. * seg.velocity_fHill / (seg.max_shortening_rate_fHill * seg.fiber_length0_fHill)
+    if u < 0.:
+        factor = max(0., 1. + u) / (1. - u / seg.fv_shape_fHill)
+    else:
+        factor = 1. + (seg.fv_max_fHill - 1.) * u / (u + seg.fv_shape_fHill)
+    return seg.Fc_fHill * factor
 
 
 class TreadmillCoupling:
@@ -498,8 +681,12 @@ class TreadmillCoupling:
         self.history = defaultdict(list)
         self.metadata = self._on_master(self._make_body)
         if feedback is not None:
+            feedback.peak_force_n = self.metadata['peak_force_N']
             if NEURAL_FEEDBACK:
-                feedback.configure_paw_load(self.metadata['pelvis_support']['nominal_paw_load_N'])
+                support = self.metadata['pelvis_support']
+                feedback.configure_paw_load(
+                    support['nominal_paw_load_N'],
+                    body_weight_n=support['body_weight_N'] if self.metadata.get('rig_balance') else None)
             self.metadata['sensory_feedback'] = feedback.metadata
         activation_kinetics = NEURAL_ACTIVATION_KINETICS if NEURAL_FEEDBACK else {}
         self.metadata['activation_kinetics'] = activation_kinetics
@@ -514,7 +701,7 @@ class TreadmillCoupling:
                 cell.set_musculotendon_length(path_mm)
                 kinetics = activation_kinetics.get(group)
                 for segment in cell.muscle_unit:
-                    segment.p0_fHill = PEAK_FORCE_N[group]
+                    segment.p0_fHill = self.metadata['peak_force_N'][group]
                     if not hasattr(segment, 'passive_start_fHill'):
                         raise RuntimeError('Recompile NEURON mechanisms: nrnivmodl mod_files '
                                            '(treadmill requires passive fibre initialization)')
@@ -528,13 +715,21 @@ class TreadmillCoupling:
                         segment.am_fall_scale_CaSP = kinetics['am_fall_scale']
 
     def _make_body(self):
-        from constants import TREADMILL_LEADING_SIDE
+        from constants import NEURAL_FEEDBACK, TREADMILL_LEADING_SIDE
 
         belt_mps = float(os.environ.get('CPG_BELT_MPS', '.2'))
         if not math.isfinite(belt_mps) or belt_mps < 0:
             raise ValueError('CPG_BELT_MPS must be finite and non-negative')
+        balance = os.environ.get('CPG_RIG_BALANCE', '1')
+        if balance not in ('0', '1'):
+            raise ValueError('CPG_RIG_BALANCE must be 0 or 1')
+        paw_pelvis = os.environ.get('CPG_PAW_PELVIS', '1')
+        if paw_pelvis not in ('0', '1'):
+            raise ValueError('CPG_PAW_PELVIS must be 0 or 1')
         self.body = TreadmillBody(source_path(), self.exchange_ms, belt_mps, TREADMILL_LEADING_SIDE,
-                                  cut_fields=getattr(self.feedback, 'cut_fields', 0))
+                                  cut_fields=getattr(self.feedback, 'cut_fields', 0),
+                                  balance=NEURAL_FEEDBACK and balance == '1',
+                                  paw_pelvis=NEURAL_FEEDBACK and balance == '1' and paw_pelvis == '1')
         return self.body.metadata
 
     def _on_master(self, operation):
@@ -550,11 +745,12 @@ class TreadmillCoupling:
         return value
 
     def _collect(self):
-        local = np.zeros((len(self.pools), 5))
+        local = np.zeros((len(self.pools), 6))
         invalid = 0.
         for idx, cells in enumerate(self.pools):
             for cell in cells:
-                sample = (*cell.mechanical_state(), cell.passive_fibre_force(), cell.fibre_activation())
+                sample = (*cell.mechanical_state(), cell.passive_fibre_force(),
+                          cell.fibre_activation(), active_fiber_force(cell))
                 if not np.isfinite(sample).all() or sample[0] < 0:
                     invalid = 1.
                 else:
@@ -572,7 +768,8 @@ class TreadmillCoupling:
         if not math.isclose(self.body.data.time * 1000, time_ms, rel_tol=0, abs_tol=1e-6):
             raise RuntimeError('MuJoCo did not reach the requested time; physics may have reset')
         row = self.body.sample(lengths, muscle_states[:, :3], time_ms,
-                               passive_forces=muscle_states[:, 3], activations=muscle_states[:, 4])
+                               passive_forces=muscle_states[:, 3], activations=muscle_states[:, 4],
+                               active_forces=muscle_states[:, 5])
         currents = None
         if self.feedback is not None:
             currents = self.feedback.update(row, time_ms, min(time_ms + self.exchange_ms, self.tstop_ms))

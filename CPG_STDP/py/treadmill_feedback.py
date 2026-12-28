@@ -1,7 +1,9 @@
 import math
 import random
 
-from constants import BWS, CV_number, HIP_E_IA_STRETCH_RANGE, RANDOM_SEED, h, k, pc, rank, speed
+from constants import (BWS, CUT_RG_FLEXION_MODULATION, CV_number, HIGH_LOAD_RG_F_MAX_GAIN,
+                       HIP_E_IA_STRETCH_RANGE, HIP_IA_BRAKE_RELEASE_ACTIVATION, HIP_IA_SINGLE_SUPPORT_MIN_GAIN,
+                       IB_RG_UNLOADED_MODULATION, RANDOM_SEED, h, k, pc, rank, speed)
 from treadmill_mechanics import GROUPS, PEAK_FORCE_N, SIDES
 from utils_cpg import genconnect, get_gid
 
@@ -19,9 +21,9 @@ def load_rate(load, threshold, full_scale, max_rate):
     return max_rate * min(1., max(0., (load - threshold) / (full_scale - threshold)))
 
 
-def relative_tension(row, side, phase):
+def relative_tension(row, side, phase, peak_force_n=PEAK_FORCE_N):
     groups = PHASE_GROUPS[phase]
-    return sum(row[f'{side}_{group}_force_N'] / PEAK_FORCE_N[group] for group in groups) / len(groups)
+    return sum(row[f'{side}_{group}_force_N'] / peak_force_n[group] for group in groups) / len(groups)
 
 
 class SensorySource:
@@ -54,6 +56,8 @@ class SensorySource:
 
 
 class TreadmillFeedback:
+    peak_force_n = PEAK_FORCE_N
+
     def __init__(self, legs, *, cut, ib):
         self.cut = cut
         self.ib = ib
@@ -96,7 +100,7 @@ class TreadmillFeedback:
                                                    CUT_FULL_SCALE_N, CUT_MAX_HZ) * (1 - BWS)
                                          if self.cut else 0.)
             for phase in PHASE_GROUPS:
-                row[f'{side}_Ib_{phase}_rate_Hz'] = (load_rate(relative_tension(row, side, phase), IB_THRESHOLD_FRACTION,
+                row[f'{side}_Ib_{phase}_rate_Hz'] = (load_rate(relative_tension(row, side, phase, self.peak_force_n), IB_THRESHOLD_FRACTION,
                                                             IB_FULL_SCALE_FRACTION, IB_MAX_HZ)
                                                    if self.ib else 0.)
         for key, sources in self.sources.items():
@@ -105,19 +109,24 @@ class TreadmillFeedback:
 
 
 class TreadmillReceptors:
+    peak_force_n = PEAK_FORCE_N
     cut_fields = CV_number
     # Sampled bioaffrat cells began sustained firing between 0.45 and 0.55 nA.
     CUT_MAX_NA = .58
     CUT_HALF_SATURATION_N = .015
     CUT_FILTER_MS = 5.
-    # Fractions of the nominal weight left on the two paws by the support.
     FLEXOR_OWN_LOAD_FRACTIONS = (.06, .60)
     FLEXOR_OPPOSITE_SUPPORT_FRACTIONS = (.06, .28)
     FLEXOR_OPPOSITE_BRAKE_FRACTION = .50
+    SINGLE_SUPPORT_BRAKE_FRACTION = .75
     FLEXOR_LOAD_MAX_NA = .38
+    OPPOSITE_SUPPORT_REFERENCE_BW = .35
+    PARTIAL_LOAD_REFERENCE_BW = .20
+    HIGH_LOAD_EXTRA_NA = .06
     # Additional inhibition only during partial support. In_load_F covers high loads.
     SUPPORT_RISE_FRACTIONS = (.06, .15)
     SUPPORT_FADE_FRACTIONS = (.42, .60)
+    RIG_SUPPORT_FADE_FRACTIONS = (.75, 1.30)
     SUPPORT_OPPOSITE_FRACTIONS = (.18, .42)
     IB_MAX_NA = 1.5
     IB_HALF_SATURATION_FRACTION = .25
@@ -132,9 +141,18 @@ class TreadmillReceptors:
 
     def __init__(self, legs):
         self.clamps = {}
+        self.projections = {}
+        self.last_gain = {}
         self.cut_load = {}
         self.last_sample_ms = None
         for side, leg in zip(SIDES, legs):
+            # Only local targets. Snapshot the final weights including injury scaling.
+            for name, connections in (('Ib_E_to_RG_E', leg.ib_rg_connections),
+                                      ('CV_to_RG_E', leg.cut_rg_connections),
+                                      ('Ia_hip_F_to_RG_F', leg.hip_ia_rg_connections),
+                                      ('In_support_F_to_RG_F', leg.support_rg_connections),
+                                      ('In_load_F_to_RG_F', leg.load_rg_connections)):
+                self.projections[f'{side}_{name}_gain'] = [(nc, nc.weight[0]) for nc in connections]
             for layer in range(self.cut_fields):
                 self.clamps[f'{side}_CV{layer+1}_current_nA'] = [
                     self._clamp(gid) for gid in leg.dict_CV_pool[layer] if pc.gid_exists(gid)]
@@ -154,7 +172,7 @@ class TreadmillReceptors:
                              self.CUT_HALF_SATURATION_N / self.cut_fields,
                          'cut_filter_ms': self.CUT_FILTER_MS,
                          'partial_support_inhibition': {
-                             'interneurons': 'In_support_F', 'targets': ['InF', 'PF_knee_F'],
+                             'interneurons': 'In_support_F', 'targets': ['InF', 'PF_knee_F', 'RG_F'],
                              'rise_fractions': self.SUPPORT_RISE_FRACTIONS,
                              'fade_fractions': self.SUPPORT_FADE_FRACTIONS,
                              'opposite_fractions': self.SUPPORT_OPPOSITE_FRACTIONS,
@@ -170,6 +188,7 @@ class TreadmillReceptors:
                          'ib_threshold_fraction': IB_THRESHOLD_FRACTION,
                          'ib_half_saturation_above_threshold_fraction': self.IB_HALF_SATURATION_FRACTION,
                          'ib_input': 'homonymous ankle tendon tension divided by its peak force',
+                         'Ib_E_to_RG_E_modulation': IB_RG_UNLOADED_MODULATION,
                          'ia_rest_nA': self.IA_REST_NA, 'ia_max_nA': self.IA_MAX_NA,
                          'ia_length_nA_per_fraction': self.IA_LENGTH_NA_PER_FRACTION,
                          'ia_velocity_nA_per_fibre_length_per_s': self.IA_VELOCITY_NA_PER_FIBRE_LENGTH_S,
@@ -191,19 +210,57 @@ class TreadmillReceptors:
         return min(cls.IA_MAX_NA, recruitment * (cls.IA_MAX_NA + dynamic))
 
     @classmethod
-    def partial_support_current(cls, own_fraction, opposite_fraction):
+    def partial_support_current(cls, own_fraction, opposite_fraction, fade_fractions=None):
         contact = load_rate(own_fraction, *cls.SUPPORT_RISE_FRACTIONS, 1.)
-        high_load = load_rate(own_fraction, *cls.SUPPORT_FADE_FRACTIONS, 1.)
+        high_load = load_rate(own_fraction, *(fade_fractions or cls.SUPPORT_FADE_FRACTIONS), 1.)
         supported = load_rate(opposite_fraction, *cls.SUPPORT_OPPOSITE_FRACTIONS, 1.)
         return cls.FLEXOR_LOAD_MAX_NA * contact * (1. - high_load) * (1. - supported)
 
-    def configure_paw_load(self, nominal_load_n):
+    def configure_paw_load(self, nominal_load_n, *, body_weight_n=None):
+        self.hip_f_range = (self.HIP_IA_STRETCH_THRESHOLD, self.HIP_IA_FULL_STRETCH)
+        own_reference = nominal_load_n
         self.nominal_load_n = nominal_load_n
-        self.own_load_range_n = tuple(nominal_load_n * fraction for fraction in self.FLEXOR_OWN_LOAD_FRACTIONS)
-        self.opposite_support_range_n = tuple(nominal_load_n * fraction
+        self.opposite_reference_n = self.partial_reference_n = nominal_load_n
+        self.high_load_extra_nA = 0.
+        self.high_load_max_gain = 1.
+        self.balanced = body_weight_n is not None
+        self.support_fade = self.SUPPORT_FADE_FRACTIONS
+        self.single_support_brake = self.FLEXOR_OPPOSITE_BRAKE_FRACTION
+        if body_weight_n is not None:
+            own_reference = max(nominal_load_n, .75 * body_weight_n)
+            self.opposite_reference_n = max(nominal_load_n, self.OPPOSITE_SUPPORT_REFERENCE_BW * body_weight_n)
+            self.partial_reference_n = max(nominal_load_n, self.PARTIAL_LOAD_REFERENCE_BW * body_weight_n)
+            self.high_load_extra_nA = self.HIGH_LOAD_EXTRA_NA
+            self.high_load_max_gain = HIGH_LOAD_RG_F_MAX_GAIN
+            self.support_fade = self.RIG_SUPPORT_FADE_FRACTIONS
+            self.single_support_brake = self.SINGLE_SUPPORT_BRAKE_FRACTION
+            self.hip_f_range = (.01, .085)
+        self.metadata.update(hip_ia_stretch_threshold_fraction=self.hip_f_range[0],
+                             hip_ia_full_stretch_fraction=self.hip_f_range[1])
+        self.metadata['support_modulation'] = {
+            'enabled': self.balanced,
+            'Ia_hip_F_to_RG_F_min_gain': HIP_IA_SINGLE_SUPPORT_MIN_GAIN,
+            'Ia_hip_F_brake_release_ankle_F_activation': HIP_IA_BRAKE_RELEASE_ACTIVATION,
+            'In_support_F_to_RG_F_gain': 'Own minus opposite load over opposite_support_range_N, clipped to [0,1]',
+            'CV_to_RG_E': CUT_RG_FLEXION_MODULATION,
+            'CV_weights': 'Effective transmission including sensory gain; STDP disabled',
+        }
+        self.own_load_range_n = tuple(own_reference * fraction for fraction in self.FLEXOR_OWN_LOAD_FRACTIONS)
+        self.high_load_range_n = (self.own_load_range_n[1], own_reference)
+        self.opposite_support_range_n = tuple(self.opposite_reference_n * fraction
                                               for fraction in self.FLEXOR_OPPOSITE_SUPPORT_FRACTIONS)
+        self.metadata['partial_support_inhibition'].update(
+            single_support_fade_fractions=self.support_fade,
+            fade_blend='Filtered load difference scaled over opposite_support_range_N',
+            own_reference_N=self.partial_reference_n, opposite_reference_N=self.opposite_reference_n)
         self.metadata['flexor_load_inhibition'].update(
-            nominal_paw_load_N=nominal_load_n, own_load_range_N=self.own_load_range_n,
+            nominal_paw_load_N=nominal_load_n, own_reference_N=own_reference,
+            opposite_reference_N=self.opposite_reference_n,
+            high_load_range_N=self.high_load_range_n, high_load_extra_nA=self.high_load_extra_nA,
+            RG_F_max_gain=self.high_load_max_gain,
+            single_support_brake_fraction=self.single_support_brake,
+            max_nA=self.FLEXOR_LOAD_MAX_NA + self.high_load_extra_nA,
+            own_load_range_N=self.own_load_range_n,
             opposite_support_range_N=self.opposite_support_range_n)
 
     @staticmethod
@@ -240,14 +297,35 @@ class TreadmillReceptors:
 
             own_load = load_rate(loads[side], *self.own_load_range_n, 1.)
             support = load_rate(loads[opposite], *self.opposite_support_range_n, 1.)
-            opposite_brake = self.FLEXOR_OPPOSITE_BRAKE_FRACTION * (1. - support)
+            imbalance = load_rate(loads[side] - loads[opposite], *self.opposite_support_range_n, 1.)
+            base = self.FLEXOR_OPPOSITE_BRAKE_FRACTION
+            opposite_brake = (base + imbalance * (self.single_support_brake - base)) * (1. - support)
             brake = own_load + (1. - own_load) * opposite_brake
-            currents[f'{side}_In_load_F_current_nA'] = self.FLEXOR_LOAD_MAX_NA * brake
-            currents[f'{side}_In_support_F_current_nA'] = self.partial_support_current(
-                loads[side] / self.nominal_load_n, loads[opposite] / self.nominal_load_n)
+            extra = load_rate(loads[side], *self.high_load_range_n, self.high_load_extra_nA)
+            currents[f'{side}_In_load_F_current_nA'] = self.FLEXOR_LOAD_MAX_NA * brake + extra
+            currents[f'{side}_In_load_F_to_RG_F_gain'] = 1. + load_rate(
+                loads[side], *self.high_load_range_n, self.high_load_max_gain - 1.)
+            cfg = IB_RG_UNLOADED_MODULATION
+            unloaded = 1. - load_rate(loads[side], 0., cfg['full_transmission_N'], 1.)
+            flexion = load_rate(row[f'{side}_ankle_F_activation'], *cfg['ankle_F_activation_range'], 1.)
+            currents[f'{side}_Ib_E_to_RG_E_gain'] = 1. - (1. - cfg['min_gain']) * unloaded * flexion
+            currents[f'{side}_In_support_F_to_RG_F_gain'] = imbalance if self.balanced else 0.
+            release = load_rate(row[f'{side}_ankle_F_activation'], *HIP_IA_BRAKE_RELEASE_ACTIVATION, 1.)
+            single = imbalance * (1. - support) * (1. - release) if self.balanced else 0.
+            currents[f'{side}_Ia_hip_F_to_RG_F_gain'] = 1. - (1. - HIP_IA_SINGLE_SUPPORT_MIN_GAIN) * single
+            cut = CUT_RG_FLEXION_MODULATION
+            light = 1. - load_rate(loads[side], *cut['load_range_N'], 1.)
+            flex = load_rate(row[f'{side}_ankle_F_activation'], *cut['ankle_F_activation_range'], 1.)
+            transfer = light * flex if self.balanced else 0.
+            currents[f'{side}_CV_to_RG_E_gain'] = 1. - (1. - cut['min_gain']) * transfer
+            own_fraction = loads[side] / self.partial_reference_n
+            other_fraction = loads[opposite] / self.opposite_reference_n
+            partial = self.partial_support_current(own_fraction, other_fraction)
+            extended = self.partial_support_current(own_fraction, other_fraction, self.support_fade)
+            currents[f'{side}_In_support_F_current_nA'] = partial + imbalance * (extended - partial)
             for phase in PHASE_GROUPS:
                 group = f'{side}_ankle_{phase}'
-                tension = row[f'{group}_force_N'] / PEAK_FORCE_N[f'ankle_{phase}']
+                tension = row[f'{group}_force_N'] / self.peak_force_n[f'ankle_{phase}']
                 row[f'{side}_Ib_{phase}_normalized_tension'] = tension
                 load_above_threshold = max(0., tension - IB_THRESHOLD_FRACTION)
                 currents[f'{side}_Ib_{phase}_current_nA'] = (
@@ -262,7 +340,7 @@ class TreadmillReceptors:
             group = f'{side}_hip_F'
             stretch = row[f'{group}_fiber_stretch_fraction']
             velocity = row[f'{group}_fiber_velocity_mm_s']
-            stretch_drive = load_rate(stretch, self.HIP_IA_STRETCH_THRESHOLD, self.HIP_IA_FULL_STRETCH,
+            stretch_drive = load_rate(stretch, *self.hip_f_range,
                                       self.IA_MAX_NA - self.HIP_IA_REST_NA)
             drive = (self.HIP_IA_REST_NA + stretch_drive
                      + self.HIP_IA_VELOCITY_NA_PER_MM_S * velocity)
@@ -273,6 +351,12 @@ class TreadmillReceptors:
         return currents
 
     def apply(self, currents):
+        for name, projection in self.projections.items():
+            gain = currents[name]
+            if gain != self.last_gain.get(name):
+                for nc, base in projection:
+                    nc.weight[0] = base * gain
+                self.last_gain[name] = gain
         for name, clamps in self.clamps.items():
             for clamp in clamps:
                 clamp.amp = currents[name]

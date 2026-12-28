@@ -210,7 +210,7 @@ class LEG:
         # network), only the weights are scaled, see injury_scales()
         scales = injury_scales()
         ib_rg_scale = NEURAL_IB_RG_SCALE if NEURAL_FEEDBACK else 1.
-        self._scaled(ib_rg_scale * scales["ib_rg"], lambda: connectcells(
+        self.ib_rg_connections = self._scaled(ib_rg_scale * scales["ib_rg"], lambda: connectcells(
             self, self.Ib_aff_E, self.RG_E, weight=w_Ib, delay=3, stdptype=stdp_Ib))
         if not NEURAL_FEEDBACK:
             connectcells(self, self.Ib_aff_F, self.RG_F, weight=w_Ib, delay=3, stdptype=stdp_Ib)
@@ -230,11 +230,13 @@ class LEG:
         cut_stdp = cut_recovery_stdp(w_Ib, w_cut) or dict(
             stdp_wmax=w_cut * STDP_MAX_WEIGHT_FACTOR, stdp_hebbwt=w_cut * STDP_HEBB_STEP_FRACTION)
         first_cut_stdp = len(self.stdpmechs)
+        first_cut_connection = len(self.netcons)
         for layer in range(CV_number):
             self._scaled(cut_factor, lambda: connectcells(
                 self, self.dict_CV_pool[layer], self.dict_RG_E[layer], w_cut_plantar, 3,
                 stdptype=stdp_CV, **cut_stdp))
         if NEURAL_FEEDBACK:
+            self.cut_rg_connections = self.netcons[first_cut_connection:]
             for synapse in self.stdpmechs[first_cut_stdp:]:
                 synapse.STDPon = 0
 
@@ -305,8 +307,10 @@ class LEG:
                 connectcells(self, rg, pattern, 0.01, 1, pre_name=f'RG_{phase}', post_name=f'PF_{group}')
                 connectcells(self, antagonist, pattern, 0.01, 1, inhtype=True,
                              pre_name=f'In_antagonist_{phase}', post_name=f'PF_{group}')
+                if NEURAL_FEEDBACK and group == 'hip_E':
+                    self._add_somatic_projection(self.InF, pattern, **HIP_EXTENSOR_INHIBITION)
                 if NEURAL_FEEDBACK and group == 'knee_E':
-                    self._add_somatic_inhibition(
+                    self._add_somatic_projection(
                         self.InF, pattern, total_uS=KNEE_EXTENSOR_INHIBITION_US,
                         rise_ms=KNEE_EXTENSOR_INHIBITION_RISE_MS, decay_ms=KNEE_EXTENSOR_INHIBITION_DECAY_MS,
                         delay_ms=KNEE_EXTENSOR_INHIBITION_DELAY_MS, reversal_mV=KNEE_EXTENSOR_INHIBITION_REVERSAL_MV)
@@ -315,8 +319,9 @@ class LEG:
                 connectcells(self, motors, muscles, 10, 2, N=45, sect='muscle',
                              pre_name=f'mns_{group}', post_name=f'muscle_{group}')
 
-    def _add_somatic_inhibition(self, sources, targets, *, total_uS, rise_ms, decay_ms,
+    def _add_somatic_projection(self, sources, targets, *, total_uS, rise_ms, decay_ms,
                                 delay_ms, reversal_mV):
+        first = len(self.netcons)
         weight = total_uS / len(sources)
         for gid in targets:
             if not pc.gid_exists(gid):
@@ -331,17 +336,22 @@ class LEG:
                 connection.weight[0] = weight
                 connection.delay = delay_ms
                 self.netcons.append(connection)
+        return self.netcons[first:]
 
     def add_flexor_load_inhibition(self):
         self.In_load_F = addpool(self, self.nInt, 'In_load_F', 'int')
-        targets = self.RG_F + self.InF + self.treadmill_patterns['knee_F']
-        self._add_somatic_inhibition(self.In_load_F, targets, **FLEXOR_LOAD_INHIBITION)
+        self.load_rg_connections = self._add_somatic_projection(
+            self.In_load_F, self.RG_F, **FLEXOR_LOAD_INHIBITION)
+        targets = self.InF + self.treadmill_patterns['knee_F']
+        self._add_somatic_projection(self.In_load_F, targets, **FLEXOR_LOAD_INHIBITION)
 
     def add_partial_support_inhibition(self):
-        # Protect the two routes from Ia_hip_F that bypass RG_F. Leave RG_F itself alone.
+        # Also resist initiation from Ia_hip_F while this paw carries the load alone.
         self.In_support_F = addpool(self, self.nInt, 'In_support_F', 'int')
         targets = self.InF + self.treadmill_patterns['knee_F']
-        self._add_somatic_inhibition(self.In_support_F, targets, **PARTIAL_SUPPORT_INHIBITION)
+        self._add_somatic_projection(self.In_support_F, targets, **PARTIAL_SUPPORT_INHIBITION)
+        self.support_rg_connections = self._add_somatic_projection(
+            self.In_support_F, self.RG_F, **SUPPORT_RG_F_INHIBITION)
 
     def add_hip_extensor_feedback(self):
         self.Ia_hip_E = addpool(self, self.nAff, 'Ia_hip_E', 'aff')
@@ -349,16 +359,20 @@ class LEG:
         self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
             self, self.Ia_hip_E, self.In_hip_E, HIP_E_IA_INTERNEURON_WEIGHT, 2,
             pre_name='Ia_hip_E', post_name='In_hip_E', N=12))
-        self._add_somatic_inhibition(self.In_hip_E, self.RG_F, **HIP_E_FLEXOR_INHIBITION)
+        self._add_somatic_projection(self.In_hip_E, self.RG_F, **HIP_E_FLEXOR_INHIBITION)
 
     def add_neural_locomotor_inputs(self):
-        # Added after apply_bs_mode_to_cpg so the fast InE weight cannot overwrite it.
-        self._add_somatic_inhibition(self.InE, self.RG_F, **SLOW_INE_RG_F_INHIBITION)
+        self._add_somatic_projection(self.InE, self.RG_F, **SLOW_INE_RG_F_INHIBITION)
+        self._add_somatic_projection(self.InF, self.RG_E, **SLOW_INF_RG_E_INHIBITION)
+        for layer in self.dict_RG_F.values():
+            self._add_somatic_projection(layer, layer, **SLOW_RG_F_EXCITATION)
         self.Ia_hip_F = addpool(self, self.nAff, 'Ia_hip_F', 'aff')
         for target_name, target in (('RG_F', self.RG_F), ('InF', self.InF)):
-            self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
+            connections = self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
                 self, self.Ia_hip_F, target, HIP_IA_RG_WEIGHT, 2,
                 pre_name='Ia_hip_F', post_name=target_name, N=12))
+            if target_name == 'RG_F':
+                self.hip_ia_rg_connections = connections
         self._scaled(IA_WEIGHT_SCALE * HIP_IA_SCALE, lambda: connectcells(
             self, self.Ia_hip_F, self.treadmill_patterns['knee_F'], HIP_IA_KNEE_PF_WEIGHT, 2,
             pre_name='Ia_hip_F', post_name='PF_knee_F', N=8))
@@ -568,8 +582,10 @@ class LEG:
         '''Run connect() and scale the weights of the NetCons it created.'''
         n_before = len(self.netcons)
         connect()
-        for nc in self.netcons[n_before:]:
+        connections = self.netcons[n_before:]
+        for nc in connections:
             nc.weight[0] *= factor
+        return connections
 
     def connectinsidenucleus(self, nucleus, weight=None):
         w = weight if weight is not None else 0.25
