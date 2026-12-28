@@ -62,7 +62,12 @@ def save_run_metadata(legs=(), treadmill=None, archive=None):
                                        'ib_rg_scale': NEURAL_IB_RG_SCALE, 'ib_mn_scale': NEURAL_IB_MN_SCALE,
                                        'flexor_ib_rg_enabled': False, 'flexor_ib_mn_excitation_enabled': False,
                                        'rg_inhibition_weight': NEURAL_RG_INHIB_WEIGHT,
+                                       'InE_to_RG_F_weight': NEURAL_RG_INHIB_WEIGHT,
+                                       'InF_to_RG_E_weight': NEURAL_INF_RG_E_WEIGHT,
+                                       'InF_to_PF_hip_E': HIP_EXTENSOR_INHIBITION,
                                        'slow_InE_to_RG_F': SLOW_INE_RG_F_INHIBITION,
+                                       'slow_InF_to_RG_E': SLOW_INF_RG_E_INHIBITION,
+                                       'slow_RG_F_within_layer': SLOW_RG_F_EXCITATION,
                                        'extensor_tonic_nA': NEURAL_TONIC_NA,
                                        'flexor_tonic_nA': NEURAL_TONIC_NA * FLEXOR_TONIC_RATIO,
                                        'flexor_nap_S_per_cm2': FLEXOR_NAP_GBAR,
@@ -74,6 +79,7 @@ def save_run_metadata(legs=(), treadmill=None, archive=None):
                                        'In_hip_E_to_RG_F': HIP_E_FLEXOR_INHIBITION,
                                        'In_load_F_inhibition': FLEXOR_LOAD_INHIBITION,
                                        'In_support_F_inhibition': PARTIAL_SUPPORT_INHIBITION,
+                                       'In_support_F_to_RG_F': SUPPORT_RG_F_INHIBITION,
                                        'motor_output': {'source': 'last axon node',
                                                         'axnode_parameters': MOTOR_NODE_PARAMETERS},
                                        'motor_pattern': 'direct ankle; proximal PF with fast synapses'}
@@ -99,6 +105,8 @@ def _treadmill_recording_attrs(group, treadmill):
     group.attrs['sampling'] = ('Muscle tension used for the physics step; angles and paths at its end. '
                                'Sensory commands are held over the next exchange interval.')
     group.attrs['passive_fiber_force'] = 'Hill fibre component; not a separate force applied to MuJoCo.'
+    group.attrs['active_fiber_force'] = ('Mean of Fc times the Hill force-velocity factor per fibre, '
+                                         'excluding passive tension and fibre damping.')
     group.attrs['joint_torques'] = ('Positive follows the MuJoCo hinge axis. Constraint torque includes '
                                   'contact, joint limits and friction. Muscle torque is from tendon actuators '
                                   'and passive torque includes joint elasticity and damping.')
@@ -202,9 +210,9 @@ def short_paw_contacts(history, max_ms=20.):
 
 
 def gather_rg_spikes(recorders):
-    """All ranks participate, even those without any local RG cells."""
-    local = {(side, phase): [float(t) for _, vector in recorders[label, 'RG_' + phase] for t in vector]
-             for side, label in (('L', 'left'), ('R', 'right')) for phase in 'EF'}
+    pools = {'E': 'RG_E', 'F': 'RG_F', 'InF': 'InF', 'Ib_aff_E': 'Ib_aff_E'}
+    local = {(side, key): [float(t) for _, vector in recorders[label, pool] for t in vector]
+             for side, label in (('L', 'left'), ('R', 'right')) for key, pool in pools.items()}
     gathered = pc.py_gather(local, 0)
     if rank == 0:
         return {key: np.sort([t for part in gathered for t in part[key]]) for key in local}
@@ -232,6 +240,114 @@ def rg_coactivity(spikes, swings, window_ms=4., late_ms=50.):
     return result
 
 
+def coordination_diagnostics(history, swings, spikes, gap_ms=40.):
+    time = np.asarray(history['time_ms'])
+    result = {
+        'burst_gap_ms': gap_ms,
+        'onset_definition': 'First population spike after a gap > burst_gap_ms or start of recording.',
+        'landing_definition': 'Opposite landing ending an ongoing completed swing, otherwise last '
+                              'completed opposite landing. Negative offset means onset before landing.',
+        'load_sampling': 'Last sample at or before onset; raw and CUT-filtered paw forces.',
+        'bursts': [],
+    }
+    for side, other in (('L', 'R'), ('R', 'L')):
+        opposite = sorted((e['liftoff_ms'], e['landing_ms']) for e in swings if e['side'] == other)
+        times = np.asarray(spikes[side, 'F'])
+        if not len(times):
+            continue
+        starts = np.r_[0, np.flatnonzero(np.diff(times) > gap_ms) + 1]
+        for i, j in zip(starts, np.r_[starts[1:], len(times)]):
+            onset = float(times[i])
+            sample = max(0, np.searchsorted(time, onset, side='right') - 1)
+            landing = max((end for start, end in opposite if start <= onset), default=None)
+            burst = {'side': side, 'start_ms': onset, 'last_spike_ms': float(times[j-1]),
+                     'spike_count': int(j - i), 'opposite_landing_ms': landing,
+                     'onset_minus_opposite_landing_ms': None if landing is None else onset - landing}
+            for label, leg in (('own', side), ('opposite', other)):
+                for field in ('contact_N', 'CUT_filtered_load_N', 'paw_clearance_mm'):
+                    key = f'{leg}_{field}'
+                    if key in history:
+                        burst[f'{label}_{field}'] = float(history[key][sample])
+            result['bursts'].append(burst)
+    result['bursts'].sort(key=lambda b: b['start_ms'])
+    return result
+
+
+def swing_diagnostics(history, swings, spikes):
+    time = np.asarray(history['time_ms'])
+    both_free = _leg_unloaded(history, 'L') & _leg_unloaded(history, 'R')
+    lower_paw = np.minimum(history['L_paw_clearance_mm'], history['R_paw_clearance_mm'])
+    airborne = both_free & (lower_paw > .1)
+    edges = np.flatnonzero(np.diff(np.r_[False, airborne[:-1], False]))
+    result = {
+        'both_unloaded_and_clear_above_0.1mm_ms': float(np.diff(time)[airborne[:-1]].sum()),
+        'both_clear_intervals': [
+            {'start_ms': float(time[i]), 'end_ms': float(time[j]),
+             'duration_ms': float(time[j] - time[i]), 'peak_lower_paw_mm': float(lower_paw[i:j].max())}
+            for i, j in edges.reshape(-1, 2)],
+        'peak_lower_paw_when_both_unloaded_mm': (
+            float(lower_paw[both_free].max()) if both_free.any() else None),
+        'phase_definition': 'All opposite liftoffs in [this liftoff, next same-side liftoff), '
+                            'as fractions of that cycle. Null means incomplete cycle.',
+        'phase_error_definition': 'Phase minus 0.5. Drift is the change from the preceding same-side '
+                                  'cycle, wrapped to [-0.5, 0.5). Both require one opposite liftoff per cycle.',
+        'swings': [],
+    }
+    lifts = {s: np.sort([e['liftoff_ms'] for e in swings if e['side'] == s]) for s in 'LR'}
+    last_phase = {'L': None, 'R': None}
+    for event in sorted(swings, key=lambda e: e['liftoff_ms']):
+        side, start, end = event['side'], event['liftoff_ms'], event['landing_ms']
+        opposite = 'R' if side == 'L' else 'L'
+        i, j = np.searchsorted(time, [start, end])
+        record = {'side': side, 'liftoff_ms': start, 'landing_ms': end,
+                  'opposite_liftoff_phases': None, 'phase_error': None, 'phase_drift': None,
+                  'overlap_ms': sum(max(0., min(end, e['landing_ms']) - max(start, e['liftoff_ms']))
+                                    for e in swings if e['side'] == opposite)}
+        next_idx = np.searchsorted(lifts[side], start, side='right')
+        if next_idx < len(lifts[side]):
+            stop = lifts[side][next_idx]
+            other = lifts[opposite]
+            in_cycle = other[(other >= start) & (other < stop)]
+            record['opposite_liftoff_phases'] = ((in_cycle - start) / (stop - start)).tolist()
+            phase = record['opposite_liftoff_phases'][0] if len(in_cycle) == 1 else None
+            if phase is not None:
+                record['phase_error'] = phase - .5
+                if last_phase[side] is not None:
+                    record['phase_drift'] = (phase - last_phase[side] + .5) % 1. - .5
+            last_phase[side] = phase
+        for key, name in (('F', 'RG_F'), ('InF', 'InF'), ('E', 'RG_E'), ('Ib_aff_E', 'Ib_aff_E')):
+            times = np.asarray(spikes[side, key])
+            left, right = np.searchsorted(times, [start, end])
+            first = key in ('E', 'Ib_aff_E')
+            field = ('first_' if first else 'last_') + name + '_after_liftoff_ms'
+            record[field] = float(times[left if first else right - 1] - start) if right > left else None
+            record[name + '_spikes_first_40ms'] = int(np.searchsorted(times, min(start + 40., end)) - left)
+
+        early_end = min(start + 40., end)
+        k = np.searchsorted(time, early_end)
+        dt = np.diff(np.r_[time[i:k], early_end])
+        for field in ('force_N', 'active_fiber_force_N', 'passive_fiber_force_N'):
+            key = f'{side}_ankle_E_{field}'
+            if key in history:
+                record[f'mean_ankle_E_{field}_first_40ms'] = float(np.average(history[key][i:k], weights=dt))
+
+        t = time[i:j+1]
+        midpoint = (start + end) / 2.
+        for component in ('muscle', 'passive', 'spring', 'damper'):
+            key = f'{side}_hip_{component}_torque_Nm'
+            if key not in history:
+                continue
+            power = np.multiply(history[key][i:j+1], history[f'{side}_hip_velocity_rad_s'][i:j+1])
+            half = np.searchsorted(t, midpoint)
+            for label, x, y in (('full', t, power),
+                                ('first_half', np.r_[t[:half], midpoint],
+                                 np.r_[power[:half], np.interp(midpoint, t, power)])):
+                record[f'hip_{component}_work_{label}_mJ'] = float(
+                    np.dot(np.diff(x), .5 * (y[1:] + y[:-1])))
+        result['swings'].append(record)
+    return result
+
+
 def save_treadmill_recordings(treadmill, version, archive=None, rg_spikes=None):
     if rank != 0:
         return
@@ -247,6 +363,10 @@ def save_treadmill_recordings(treadmill, version, archive=None, rg_spikes=None):
     if rg_spikes is not None:
         coactivity = rg_coactivity(rg_spikes, swings)
         diagnostics['rg_coactivity_json'] = json.dumps(coactivity)
+        diagnostics['swing_diagnostics_json'] = json.dumps(
+            swing_diagnostics(treadmill.history, swings, rg_spikes), allow_nan=False)
+        diagnostics['coordination_json'] = json.dumps(
+            coordination_diagnostics(treadmill.history, swings, rg_spikes), allow_nan=False)
         for side in ('L', 'R'):
             stats = coactivity[side]
             late = sum(e['late_paired_F_spikes'] for e in coactivity['swings'] if e['side'] == side)

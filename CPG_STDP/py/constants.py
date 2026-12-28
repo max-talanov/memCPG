@@ -115,12 +115,34 @@ if TREADMILL_LEADING_SIDE not in {'L', 'R', 'none'}:
     raise ValueError('CPG_LEADING_SIDE must be L, R or none')
 NEURAL_CUT_RG_SCALE = .025
 NEURAL_IB_RG_SCALE = .003
+IB_RG_UNLOADED_MODULATION = {
+    'full_transmission_N': .10, 'ankle_F_activation_range': (.30, .75),
+    'min_gain': .40,
+}
+HIGH_LOAD_RG_F_MAX_GAIN = 2.5
+HIP_IA_SINGLE_SUPPORT_MIN_GAIN = .40
+HIP_IA_BRAKE_RELEASE_ACTIVATION = (.15, .65)
+CUT_RG_FLEXION_MODULATION = {
+    'min_gain': .50, 'load_range_N': (.18, .30), 'ankle_F_activation_range': (.50, .80),
+}
 NEURAL_IB_MN_SCALE = .02
 NEURAL_RG_INHIB_WEIGHT = .035
-# Additional conductance per target, independent of the fast reciprocal synapses.
+NEURAL_INF_RG_E_WEIGHT = .0385
+HIP_EXTENSOR_INHIBITION = {
+    'total_uS': .012, 'rise_ms': 1., 'decay_ms': 12.,
+    'delay_ms': 1., 'reversal_mV': -80.,
+}
 SLOW_INE_RG_F_INHIBITION = {
     'total_uS': .009, 'rise_ms': 1., 'decay_ms': 10.,
     'delay_ms': 1., 'reversal_mV': -75.,
+}
+SLOW_INF_RG_E_INHIBITION = {
+    'total_uS': .009, 'rise_ms': 1., 'decay_ms': 16.,
+    'delay_ms': 1., 'reversal_mV': -75.,
+}
+SLOW_RG_F_EXCITATION = {
+    'total_uS': .00035, 'rise_ms': 2., 'decay_ms': 20.,
+    'delay_ms': 1., 'reversal_mV': 0.,
 }
 KNEE_EXTENSOR_INHIBITION_US = .09  # summed slow InF -> PF_knee_E conductance per target
 KNEE_EXTENSOR_INHIBITION_RISE_MS = 1.
@@ -135,6 +157,8 @@ PARTIAL_SUPPORT_INHIBITION = {
     'total_uS': .02, 'rise_ms': .8, 'decay_ms': 8.,
     'delay_ms': 1., 'reversal_mV': -75.,
 }
+# Weaker than the existing inhibition of InF and PF_knee_F.
+SUPPORT_RG_F_INHIBITION = dict(PARTIAL_SUPPORT_INHIBITION, total_uS=.012)
 LIVE_CUT = STEP_INPUTS in {'feedback', 'feedback-cut', 'neural'}
 LIVE_IB = STEP_INPUTS in {'feedback', 'feedback-ib', 'neural'}
 if (LIVE_CUT or LIVE_IB) and not TREADMILL_ENABLED:

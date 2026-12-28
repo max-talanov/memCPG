@@ -173,7 +173,7 @@ if __name__ == '__main__':
             bs_cmd = None
             if NEURAL_FEEDBACK:
                 mode = replace(WALK, InE_to_RG_F_weight=NEURAL_RG_INHIB_WEIGHT,
-                               InF_to_RG_E_weight=NEURAL_RG_INHIB_WEIGHT)
+                               InF_to_RG_E_weight=NEURAL_INF_RG_E_WEIGHT)
                 apply_bs_mode_to_cpg(LEG_L, LEG_R, mode)
             else:
                 bs_cmd = create_connect_bs_command(LEG_L, LEG_R, mode=WALK)
